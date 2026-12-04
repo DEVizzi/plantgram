@@ -7,6 +7,16 @@ on:
     - cron: "0 0 * * *"   # 00:00 UTC = 5:30 AM IST / 7:00 PM EST
 
   workflow_dispatch:
+    inputs:
+      check_token_only:
+        description: "Verify Instagram token health only (do not publish a post)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: plantgram-post
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -14,6 +24,7 @@ permissions:
 jobs:
   post:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout Repository
@@ -43,13 +54,21 @@ jobs:
           FB_APP_SECRET: ${{ secrets.FB_APP_SECRET }}
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-        run: python main.py
+          CHECK_TOKEN_ONLY: ${{ inputs.check_token_only || 'false' }}
+        run: |
+          if [ "$CHECK_TOKEN_ONLY" = "true" ]; then
+            python main.py --check-token
+          else
+            python main.py
+          fi
 
-      - name: 💾 Commit updated history.txt
+      - name: Commit updated history.txt
+        if: inputs.check_token_only != true
         run: |
           git config user.name "GitHub Actions Bot"
           git config user.email "actions@github.com"

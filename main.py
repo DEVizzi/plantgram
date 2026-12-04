@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import time
 import random
 import requests
@@ -11,12 +12,25 @@ import cv2
 import numpy as np
 from PIL import Image, ImageEnhance
 
-# Load environment variables
+# Load environment variables (local dev only; in CI values come from GitHub Secrets)
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_URL = "https://graph.facebook.com/v19.0"
+GRAPH_API_VERSION = "v22.0"
+BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+IG_GRAPH_URL = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
 HTTP_TIMEOUT = 60
+
+_SECRET_ENV_KEYS = (
+    "IG_ACCESS_TOKEN",
+    "IG_USER_TOKEN",
+    "FB_APP_SECRET",
+    "GOOGLE_API_KEY",
+    "PIXABAY_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+    "PEXELS_API_KEY",
+    "CLOUDINARY_API_SECRET",
+)
 
 cloudinary.config(
     cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
@@ -25,8 +39,24 @@ cloudinary.config(
 )
 
 # Instagram Graph API credentials
-ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN")  # Permanent Page token (or long-lived token)
-IG_USER_ID = os.getenv("IG_USER_ID")        # Your Instagram Business Account ID
+ACCESS_TOKEN = (os.getenv("IG_ACCESS_TOKEN") or "").strip()  # Permanent System User / Page token (or IG token)
+IG_USER_ID = (os.getenv("IG_USER_ID") or "").strip()        # Numeric Instagram Business/Creator Account ID
+
+
+def _redact_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
+    """Mask configured secret values before printing errors or logs."""
+    out = str(text or "")
+    candidates = [os.getenv(k, "") for k in _SECRET_ENV_KEYS] + [ACCESS_TOKEN or "", *extra]
+    for sec in candidates:
+        s = str(sec or "").strip()
+        if len(s) >= 6 and s in out:
+            out = out.replace(s, "***")
+    return out
+
+
+def _meta_base_url_for_token(token: str) -> str:
+    """Use graph.instagram.com for Instagram-Login tokens (IG...) and graph.facebook.com otherwise."""
+    return IG_GRAPH_URL if str(token or "").strip().startswith("IG") else BASE_URL
 
 
 class SystemMessage:
@@ -61,9 +91,10 @@ class ChatGoogleGenerativeAI:
         }
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+        headers = {"x-goog-api-key": api_key}
         for candidate_model in (self.model, "models/gemini-3.1-flash-lite", "models/gemini-flash-latest"):
-            url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent?key={api_key}"
-            resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+            url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
+            resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
             if resp.status_code == 404:
                 continue
             resp.raise_for_status()
@@ -565,7 +596,9 @@ def limit_hashtags(caption: str) -> str:
 # ... [Keep your existing search_plant_image and generate_caption implementations]
 
 def _persist_env_var(key: str, value: str) -> None:
-    """Updates a key=value entry in the local .env file if it exists."""
+    """Updates a key=value entry in the local .env file if it exists (never writes .env in CI)."""
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        return
     env_file = os.path.join(BASE_DIR, ".env")
     if not os.path.exists(env_file):
         return
@@ -581,28 +614,104 @@ def _persist_env_var(key: str, value: str) -> None:
         lines.append(f"{key}={value}")
     with open(env_file, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(env_file, 0o600)
+    except OSError:
+        pass
 
 
-def ensure_long_lived_ig_token() -> str:
-    """
-    Checks IG_ACCESS_TOKEN expiration via /debug_token.
-    - If expires_at == 0, it is already a permanent non-expiring Page token.
-    - If < 45 days remain (or it is a User token) and FB_APP_ID/FB_APP_SECRET are set,
-      automatically exchanges for a 60-day User token and derives a permanent
-      non-expiring Page Access Token (expires_at == 0) via /me/accounts.
-    """
-    global ACCESS_TOKEN
-    if not ACCESS_TOKEN:
+def _exchange_for_permanent_page_token(source_token: str, fb_app_id: str, fb_app_secret: str) -> str:
+    """Exchange a valid Facebook User token for a 60-day token and derive a non-expiring Page token via /me/accounts."""
+    ex_resp = requests.get(
+        f"{BASE_URL}/oauth/access_token",
+        params={
+            "grant_type": "fb_exchange_token",
+            "client_id": fb_app_id,
+            "client_secret": fb_app_secret,
+            "fb_exchange_token": source_token,
+        },
+        timeout=HTTP_TIMEOUT,
+    ).json()
+    long_user_token = ex_resp.get("access_token")
+    if not long_user_token:
         return ""
 
-    fb_app_id = os.getenv("FB_APP_ID", "")
-    fb_app_secret = os.getenv("FB_APP_SECRET", "")
-    app_token = f"{fb_app_id}|{fb_app_secret}" if (fb_app_id and fb_app_secret) else ACCESS_TOKEN
+    _persist_env_var("IG_USER_TOKEN", long_user_token)
+    os.environ["IG_USER_TOKEN"] = long_user_token
+    final_token = long_user_token
+
+    pages_resp = requests.get(
+        f"{BASE_URL}/me/accounts",
+        headers={"Authorization": f"Bearer {long_user_token}"},
+        params={"fields": "id,name,access_token,instagram_business_account"},
+        timeout=HTTP_TIMEOUT,
+    ).json()
+    for page in pages_resp.get("data", []):
+        ig_acct = (page.get("instagram_business_account") or {}).get("id")
+        if ig_acct == IG_USER_ID and page.get("access_token"):
+            final_token = page["access_token"]
+            print("✅ Obtained permanent non-expiring Page/Instagram access token via /me/accounts!")
+            break
+    return final_token
+
+
+def ensure_long_lived_ig_token(fail_on_invalid: bool = False) -> str:
+    """
+    Checks IG_ACCESS_TOKEN validity & expiration before wasting image/Gemini/Cloudinary calls.
+    - Supports Meta Business System User tokens (never expire, survive password changes).
+    - Supports Facebook Page/User tokens via /debug_token (auto-exchanges if < 45 days remain
+      or recovers via a distinct IG_USER_TOKEN if IG_ACCESS_TOKEN is invalid).
+    - Supports Instagram-Login tokens (IG...) via graph.instagram.com /me.
+    """
+    global ACCESS_TOKEN
+    token = (ACCESS_TOKEN or "").strip()
+    if not token:
+        msg = "❌ IG_ACCESS_TOKEN secret is missing or empty."
+        if fail_on_invalid:
+            raise RuntimeError(msg)
+        print(msg)
+        return ""
+
+    # Path A: Instagram-Login token (IG...) verified on graph.instagram.com
+    if token.startswith("IG"):
+        try:
+            me_resp = requests.get(
+                f"{IG_GRAPH_URL}/me",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"fields": "id,username"},
+                timeout=HTTP_TIMEOUT,
+            ).json()
+            if me_resp.get("error"):
+                err = _redact_secrets(str(me_resp["error"]), (token,))
+                msg = (
+                    f"❌ Instagram-Login token is invalid/expired: {err}. "
+                    "Re-generate IG_ACCESS_TOKEN (or switch to a never-expiring Meta Business System User token)."
+                )
+                if fail_on_invalid:
+                    raise RuntimeError(msg)
+                print(msg)
+                return token
+            print(f"🔒 Instagram-Login token verified cleanly (@{me_resp.get('username', 'unknown')}).")
+            return token
+        except RuntimeError:
+            raise
+        except Exception as e:
+            warn = _redact_secrets(str(e), (token,))
+            if fail_on_invalid:
+                raise RuntimeError(f"❌ Instagram token check failed: {warn}") from e
+            print(f"⚠️ Instagram token check/refresh warning: {warn}")
+            return token
+
+    # Path B: Facebook Graph / Meta Business System User / Page token (EAA...)
+    fb_app_id = os.getenv("FB_APP_ID", "").strip()
+    fb_app_secret = os.getenv("FB_APP_SECRET", "").strip()
+    app_token = f"{fb_app_id}|{fb_app_secret}" if (fb_app_id and fb_app_secret) else token
 
     try:
         dbg_resp = requests.get(
             f"{BASE_URL}/debug_token",
-            params={"input_token": ACCESS_TOKEN, "access_token": app_token},
+            headers={"Authorization": f"Bearer {app_token}"},
+            params={"input_token": token},
             timeout=HTTP_TIMEOUT,
         ).json()
         data = dbg_resp.get("data", {})
@@ -610,56 +719,56 @@ def ensure_long_lived_ig_token() -> str:
         expires_at = data.get("expires_at")
 
         if not is_valid:
-            print(f"⚠️ Instagram token is invalid/expired: {data.get('error', dbg_resp)}")
-            return ACCESS_TOKEN
+            err_obj = data.get("error", dbg_resp)
+            fallback_user_tok = (os.getenv("IG_USER_TOKEN") or "").strip()
+            if fallback_user_tok and fallback_user_tok != token and fb_app_id and fb_app_secret:
+                print("🔄 IG_ACCESS_TOKEN invalid; attempting recovery via IG_USER_TOKEN...")
+                recovered = _exchange_for_permanent_page_token(fallback_user_tok, fb_app_id, fb_app_secret)
+                if recovered:
+                    ACCESS_TOKEN = recovered
+                    os.environ["IG_ACCESS_TOKEN"] = recovered
+                    _persist_env_var("IG_ACCESS_TOKEN", recovered)
+                    print("✅ Recovered valid Instagram token from IG_USER_TOKEN.")
+                    return ACCESS_TOKEN
+
+            err_safe = _redact_secrets(str(err_obj), (token, app_token))
+            subcode = err_obj.get("subcode") if isinstance(err_obj, dict) else None
+            hint = (
+                " Meta revoked this login session (subcode=460: password change, security check, or exposed token). "
+                "Generate a never-expiring Meta Business System User token and update the IG_ACCESS_TOKEN GitHub Secret."
+                if subcode == 460
+                else " Update the IG_ACCESS_TOKEN GitHub Secret with a valid never-expiring Meta Business System User token."
+            )
+            msg = f"⚠️ Instagram token is invalid/expired: {err_safe}.{hint}"
+            if fail_on_invalid:
+                raise RuntimeError(msg)
+            print(msg)
+            return token
 
         if expires_at == 0:
-            print("🔒 Instagram token is a permanent non-expiring Page token.")
-            return ACCESS_TOKEN
+            tok_type = str(data.get("type") or "PAGE").upper()
+            print(f"🔒 Instagram token is a permanent non-expiring {tok_type} token.")
+            return token
 
         remaining_days = (expires_at - time.time()) / 86400 if expires_at else 0
         print(f"🔑 Instagram token expires in {remaining_days:.1f} days.")
 
         if remaining_days < 45 and fb_app_id and fb_app_secret:
             print("🔄 Exchanging/refreshing Instagram token for a permanent Page token...")
-            source_token = os.getenv("IG_USER_TOKEN") or ACCESS_TOKEN
-            ex_resp = requests.get(
-                f"{BASE_URL}/oauth/access_token",
-                params={
-                    "grant_type": "fb_exchange_token",
-                    "client_id": fb_app_id,
-                    "client_secret": fb_app_secret,
-                    "fb_exchange_token": source_token,
-                },
-                timeout=HTTP_TIMEOUT,
-            ).json()
-            long_user_token = ex_resp.get("access_token")
-            if long_user_token:
-                _persist_env_var("IG_USER_TOKEN", long_user_token)
-                os.environ["IG_USER_TOKEN"] = long_user_token
-                final_token = long_user_token
-
-                pages_resp = requests.get(
-                    f"{BASE_URL}/me/accounts",
-                    params={
-                        "fields": "id,name,access_token,instagram_business_account",
-                        "access_token": long_user_token,
-                    },
-                    timeout=HTTP_TIMEOUT,
-                ).json()
-                for page in pages_resp.get("data", []):
-                    ig_acct = (page.get("instagram_business_account") or {}).get("id")
-                    if ig_acct == IG_USER_ID and page.get("access_token"):
-                        final_token = page["access_token"]
-                        print("✅ Obtained permanent non-expiring Page/Instagram access token via /me/accounts!")
-                        break
-
+            source_token = (os.getenv("IG_USER_TOKEN") or "").strip() or token
+            final_token = _exchange_for_permanent_page_token(source_token, fb_app_id, fb_app_secret)
+            if final_token:
                 ACCESS_TOKEN = final_token
                 os.environ["IG_ACCESS_TOKEN"] = final_token
                 _persist_env_var("IG_ACCESS_TOKEN", final_token)
                 print("✅ Refreshed IG_ACCESS_TOKEN saved to .env.")
+    except RuntimeError:
+        raise
     except Exception as e:
-        print(f"⚠️ Instagram token check/refresh warning: {e}")
+        warn = _redact_secrets(str(e), (token, app_token))
+        if fail_on_invalid:
+            raise RuntimeError(f"❌ Instagram token check failed: {warn}") from e
+        print(f"⚠️ Instagram token check/refresh warning: {warn}")
 
     return ACCESS_TOKEN
 
@@ -669,41 +778,48 @@ def wait_for_media_container(container_id: str, max_wait_seconds: int = 120, pol
     Polls the Instagram Graph API container status until it is FINISHED processing.
     Prevents Graph API error 9007 ('Media ID is not available') on publish.
     """
-    endpoint = f"{BASE_URL}/{container_id}"
-    params = {"fields": "status_code,status", "access_token": ACCESS_TOKEN}
+    api_base = _meta_base_url_for_token(ACCESS_TOKEN)
+    endpoint = f"{api_base}/{container_id}"
+    headers = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
+    params = {"fields": "status_code,status"}
     elapsed = 0
     while elapsed < max_wait_seconds:
-        resp = requests.get(endpoint, params=params, timeout=HTTP_TIMEOUT).json()
+        resp = requests.get(endpoint, headers=headers, params=params, timeout=HTTP_TIMEOUT).json()
         status_code = resp.get("status_code")
-        print(f"⏳ Instagram container {container_id} status: {status_code or resp}")
+        print(f"⏳ Instagram container {container_id} status: {status_code or _redact_secrets(str(resp))}")
         if status_code == "FINISHED":
             return
         if status_code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram media container processing failed: {resp}")
+            raise RuntimeError(f"Instagram media container processing failed: {_redact_secrets(str(resp))}")
         time.sleep(poll_interval)
         elapsed += poll_interval
     raise TimeoutError(f"Timed out waiting for Instagram container {container_id} to finish processing.")
 
 
-def publish_photo(image_url: str, caption: str) -> dict:
+def publish_photo(image_url: str, caption: str, *, skip_token_check: bool = False) -> dict:
     """
-    Uploads an image to Instagram via Graph API v19.0 and publishes it.
+    Uploads an image to Instagram via Graph API v22.0 and publishes it.
     Returns the API response as a dict.
     """
-    ensure_long_lived_ig_token()
+    if not skip_token_check:
+        ensure_long_lived_ig_token(fail_on_invalid=True)
+    if not IG_USER_ID or not re.fullmatch(r"\d+", str(IG_USER_ID).strip()):
+        raise ValueError("IG_USER_ID must be a numeric Instagram Business/Creator account ID.")
     caption = limit_hashtags(caption)
     print(f"Generated caption after limit: {caption}")
 
+    api_base = _meta_base_url_for_token(ACCESS_TOKEN)
+    auth_headers = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
+
     # 1. Create a media container
-    create_endpoint = f"{BASE_URL}/{IG_USER_ID}/media"
+    create_endpoint = f"{api_base}/{IG_USER_ID}/media"
     create_payload = {
         "image_url": image_url,
         "caption": caption,
-        "access_token": ACCESS_TOKEN
     }
-    resp = requests.post(create_endpoint, data=create_payload, timeout=HTTP_TIMEOUT)
+    resp = requests.post(create_endpoint, headers=auth_headers, data=create_payload, timeout=HTTP_TIMEOUT)
     if resp.status_code != 200:
-        raise RuntimeError(f"❌ create-media error: {resp.json()}")
+        raise RuntimeError(f"❌ create-media error: {_redact_secrets(resp.text[:500])}")
     container_id = resp.json().get("id")
     print("✅ media container id:", container_id)
 
@@ -711,14 +827,13 @@ def publish_photo(image_url: str, caption: str) -> dict:
     wait_for_media_container(container_id)
 
     # 3. Publish the container
-    publish_endpoint = f"{BASE_URL}/{IG_USER_ID}/media_publish"
+    publish_endpoint = f"{api_base}/{IG_USER_ID}/media_publish"
     publish_payload = {
         "creation_id": container_id,
-        "access_token": ACCESS_TOKEN
     }
-    pub_resp = requests.post(publish_endpoint, data=publish_payload, timeout=HTTP_TIMEOUT)
+    pub_resp = requests.post(publish_endpoint, headers=auth_headers, data=publish_payload, timeout=HTTP_TIMEOUT)
     if pub_resp.status_code != 200:
-        raise RuntimeError(f"❌ publish-media error: {pub_resp.json()}")
+        raise RuntimeError(f"❌ publish-media error: {_redact_secrets(pub_resp.text[:500])}")
     print("✅ publish success:", pub_resp.json())
     return pub_resp.json()
 
@@ -863,6 +978,11 @@ def extract_image_id(url: str) -> str:
 
 # Main execution
 if __name__ == "__main__":
+    ensure_long_lived_ig_token(fail_on_invalid=True)
+    if "--check-token" in sys.argv[1:]:
+        print("✅ Instagram token health check passed.")
+        sys.exit(0)
+
     plant_name = random.choice(PLANT_LIST)
     print(f"Selected plant: {plant_name}")
 
@@ -877,6 +997,6 @@ if __name__ == "__main__":
 
     cloudinary_url = upload_to_cloudinary(enhanced_path)
 
-    result = publish_photo(cloudinary_url, caption)
+    result = publish_photo(cloudinary_url, caption, skip_token_check=True)
     print(f"Post published: {result}")
 

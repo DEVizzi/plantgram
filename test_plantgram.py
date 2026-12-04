@@ -97,6 +97,76 @@ class TestPlantgram(unittest.TestCase):
             tok = plantgram.ensure_long_lived_ig_token()
             self.assertEqual(tok, "perm_page_tok")
 
+    @patch("main.requests.get")
+    def test_ensure_long_lived_ig_token_fails_fast_on_subcode_460(self, mock_get):
+        dbg_resp = MagicMock()
+        dbg_resp.json.return_value = {
+            "data": {
+                "is_valid": False,
+                "error": {"code": 190, "subcode": 460, "message": "Session invalidated"},
+            }
+        }
+        mock_get.return_value = dbg_resp
+
+        with patch.object(plantgram, "ACCESS_TOKEN", "EAA_revoked_token_123456"), \
+             patch.dict(os.environ, {"FB_APP_ID": "app1", "FB_APP_SECRET": "supersecret_999", "IG_USER_TOKEN": ""}):
+            with self.assertRaises(RuntimeError) as ctx:
+                plantgram.ensure_long_lived_ig_token(fail_on_invalid=True)
+            err_msg = str(ctx.exception)
+            self.assertIn("subcode=460", err_msg)
+            self.assertIn("System User", err_msg)
+            self.assertNotIn("EAA_revoked_token_123456", err_msg)
+            self.assertNotIn("supersecret_999", err_msg)
+
+    @patch("main.requests.get")
+    def test_ensure_long_lived_ig_token_recovers_via_user_token(self, mock_get):
+        dbg_resp = MagicMock()
+        dbg_resp.json.return_value = {"data": {"is_valid": False, "error": {"code": 190}}}
+        ex_resp = MagicMock()
+        ex_resp.json.return_value = {"access_token": "long_user_tok_new"}
+        pages_resp = MagicMock()
+        pages_resp.json.return_value = {
+            "data": [{
+                "id": "page_1",
+                "name": "Plantgram",
+                "access_token": "recovered_page_tok",
+                "instagram_business_account": {"id": "17841400001234567"},
+            }]
+        }
+        mock_get.side_effect = [dbg_resp, ex_resp, pages_resp]
+
+        with patch.object(plantgram, "ACCESS_TOKEN", "old_bad_tok"), \
+             patch.object(plantgram, "IG_USER_ID", "17841400001234567"), \
+             patch.dict(os.environ, {"FB_APP_ID": "app1", "FB_APP_SECRET": "sec1", "IG_USER_TOKEN": "good_user_tok"}), \
+             patch("main._persist_env_var"):
+            tok = plantgram.ensure_long_lived_ig_token(fail_on_invalid=True)
+            self.assertEqual(tok, "recovered_page_tok")
+
+    @patch("main.requests.get")
+    def test_ensure_long_lived_ig_token_supports_instagram_login_token(self, mock_get):
+        me_resp = MagicMock()
+        me_resp.json.return_value = {"id": "17841400001234567", "username": "blurry_plant_love"}
+        mock_get.return_value = me_resp
+
+        with patch.object(plantgram, "ACCESS_TOKEN", "IGQWR_sample_token"):
+            tok = plantgram.ensure_long_lived_ig_token(fail_on_invalid=True)
+            self.assertEqual(tok, "IGQWR_sample_token")
+            called_url = mock_get.call_args[0][0]
+            self.assertTrue(called_url.startswith("https://graph.instagram.com/v22.0/me"))
+
+    def test_persist_env_var_skips_in_github_actions(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch("os.path.exists") as mock_exists:
+            plantgram._persist_env_var("IG_ACCESS_TOKEN", "should_not_write")
+            mock_exists.assert_not_called()
+
+    def test_redact_secrets_masks_tokens(self):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "AIzaSecretValue12345"}):
+            self.assertEqual(
+                plantgram._redact_secrets("failed key=AIzaSecretValue12345!"),
+                "failed key=***!",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
