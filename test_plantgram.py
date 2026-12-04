@@ -312,6 +312,95 @@ class TestPlantgram(unittest.TestCase):
         ambiguous = {"Spider", "Air", "Swiss Cheese", "Lipstick", "Banana", "Zebra", "Panda", "Ghost", "Ice", "Cast Iron", "Prayer", "Nerve", "Money", "Jade", "Friendship", "Ti"}
         self.assertFalse(ambiguous.intersection(set(plantgram.PLANT_LIST)))
 
+    def test_dual_key_history_and_record_published_history_dedupes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            hfile = os.path.join(tmp, "history.txt")
+            cand = {
+                "history_id": "unsplash-rnoCD2dspdg",
+                "url": "https://images.unsplash.com/photo-1610017026733-9da8ad7a2639?w=1600",
+            }
+            keys = plantgram.candidate_history_keys(cand)
+            self.assertEqual(keys, ["unsplash-rnoCD2dspdg", "photo-1610017026733"])
+            self.assertFalse(plantgram.is_candidate_in_history(cand, history_file=hfile))
+
+            written = plantgram.record_published_history(
+                keys,
+                plant_name="Variegated Monstera",
+                dhash="0f0f0f0f0f0f0f0f",
+                history_file=hfile,
+            )
+            self.assertIn("unsplash-rnoCD2dspdg", written)
+            self.assertIn("photo-1610017026733", written)
+            self.assertIn("dhash:0f0f0f0f0f0f0f0f", written)
+            self.assertIn("plant:variegated monstera", written)
+
+            # Both old photo- URL ID and new unsplash- API ID are blocked (case-insensitive)
+            self.assertTrue(plantgram.is_candidate_in_history({"url": "https://images.unsplash.com/photo-1610017026733"}, history_file=hfile))
+            self.assertTrue(plantgram.is_candidate_in_history({"history_id": "UNSPLASH-RNOCD2DSPDG"}, history_file=hfile))
+
+            # Re-recording same IDs does not duplicate ID or dHash lines
+            written2 = plantgram.record_published_history(keys, dhash="0f0f0f0f0f0f0f0f", history_file=hfile)
+            self.assertEqual(written2, [])
+
+    def test_visual_dhash_duplicate_detection_within_hamming_threshold(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            hfile = os.path.join(tmp, "history.txt")
+            plantgram.record_published_history([], dhash="0000000000000000", history_file=hfile)
+            # Exact match (0 bits) and near-identical re-encode (2 bits flipped) are blocked
+            self.assertTrue(plantgram.is_duplicate_visual_hash("", history_file=hfile, precomputed_hash="0000000000000000"))
+            self.assertTrue(plantgram.is_duplicate_visual_hash("", history_file=hfile, precomputed_hash="0000000000000003"))
+            # Different photo (many bits flipped) is allowed
+            self.assertFalse(plantgram.is_duplicate_visual_hash("", history_file=hfile, precomputed_hash="ffffffff00000000"))
+
+    def test_choose_next_plant_skips_recently_posted_plants(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            hfile = os.path.join(tmp, "history.txt")
+            target = plantgram.PLANT_LIST[0]
+            with open(hfile, "w", encoding="utf-8") as f:
+                for p in plantgram.PLANT_LIST[1:]:
+                    f.write(f"plant:{p.lower()}\n")
+            picked = plantgram.choose_next_plant(history_file=hfile, cooldown=len(plantgram.PLANT_LIST))
+            self.assertEqual(picked, target)
+
+    @patch("main.ChatGoogleGenerativeAI.invoke")
+    def test_generate_info_comment_strips_markdown_and_urls(self, mock_invoke):
+        mock_invoke.return_value = plantgram._GeminiResponse(
+            content="**🌿 Botanical Quick Guide:** Peace Lily (`Spathiphyllum`)\n\n• Light: Medium indirect\nRead more at https://example.com/guide",
+            model_used="models/gemini-3.5-flash",
+        )
+        out = plantgram.generate_info_comment("Peace Lily", visual_notes="White spathe against dark green leaves")
+        self.assertNotIn("**", out)
+        self.assertNotIn("`", out)
+        self.assertNotIn("https://", out)
+        self.assertIn("Peace Lily", out)
+        self.assertIn("Medium indirect", out)
+
+    @patch("main.time.sleep")
+    @patch("main.requests.post")
+    def test_post_first_comment_posts_retries_and_handles_missing_scope(self, mock_post, _mock_sleep):
+        # 1. Transient 9007 then 200 success
+        r_transient = MagicMock(status_code=400, text='{"error":{"code":9007}}')
+        r_transient.json.return_value = {"error": {"code": 9007, "message": "Media ID is not available"}}
+        r_ok = MagicMock(status_code=200)
+        r_ok.json.return_value = {"id": "comment_999"}
+        mock_post.side_effect = [r_transient, r_ok]
+        with patch.object(plantgram, "ACCESS_TOKEN", "EAA_secret_tok_12345"):
+            res = plantgram.post_first_comment("179000111", "🌿 Guide text", initial_delay=0)
+        self.assertEqual(res.get("id"), "comment_999")
+        self.assertIn("/179000111/comments", mock_post.call_args[0][0])
+
+        # 2. Missing permission (code 10) is non-fatal
+        r_perm = MagicMock(status_code=400, text="permission denied")
+        r_perm.json.return_value = {"error": {"code": 10, "message": "Application does not have permission for this action"}}
+        mock_post.side_effect = [r_perm]
+        with patch.object(plantgram, "ACCESS_TOKEN", "EAA_secret_tok_12345"):
+            res_skip = plantgram.post_first_comment("179000111", "🌿 Guide text", initial_delay=0)
+        self.assertTrue(res_skip.get("skipped"))
+        self.assertEqual(res_skip.get("reason"), "missing_permission")
+
 
 if __name__ == "__main__":
     unittest.main()

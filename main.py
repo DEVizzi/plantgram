@@ -876,13 +876,22 @@ def _evaluate_plant_pool(plant_name: str, output_dir: str = "output") -> dict:
         if q_idx == 0 and len(batch) < 6:
             batch.extend(fetch_inaturalist_candidates(plant_name, per_page=10))
 
+        skipped_history = 0
         for c in batch:
-            cid = c.get("history_id") or extract_image_id(c["url"])
-            if cid not in seen_ids and not is_duplicate_image(cid):
-                seen_ids.add(cid)
-                c["history_id"] = cid
-                c["score"] = score_image_candidate(c, plant_name=plant_name)
-                all_candidates.append(c)
+            keys = candidate_history_keys(c)
+            if not keys:
+                continue
+            if any(k in seen_ids for k in keys) or any(is_duplicate_image(k) for k in keys):
+                skipped_history += 1
+                continue
+            for k in keys:
+                seen_ids.add(k)
+            c["history_id"] = keys[0]
+            c["history_keys"] = keys
+            c["score"] = score_image_candidate(c, plant_name=plant_name)
+            all_candidates.append(c)
+        if skipped_history:
+            print(f"   ⏭️ Skipped {skipped_history} already-posted photo(s) from history.txt for query '{q}'.")
 
         if len(all_candidates) >= 18:
             break
@@ -894,12 +903,15 @@ def _evaluate_plant_pool(plant_name: str, output_dir: str = "output") -> dict:
                 fetch_unsplash_candidates(fallback_q, per_page=15)
                 + fetch_pexels_candidates(fallback_q, per_page=15)
             ):
-                cid = c.get("history_id") or extract_image_id(c["url"])
-                if cid not in seen_ids and not is_duplicate_image(cid):
-                    seen_ids.add(cid)
-                    c["history_id"] = cid
-                    c["score"] = score_image_candidate(c, plant_name=plant_name)
-                    all_candidates.append(c)
+                keys = candidate_history_keys(c)
+                if not keys or any(k in seen_ids for k in keys) or any(is_duplicate_image(k) for k in keys):
+                    continue
+                for k in keys:
+                    seen_ids.add(k)
+                c["history_id"] = keys[0]
+                c["history_keys"] = keys
+                c["score"] = score_image_candidate(c, plant_name=plant_name)
+                all_candidates.append(c)
 
     if not all_candidates:
         return {}
@@ -913,12 +925,23 @@ def _evaluate_plant_pool(plant_name: str, output_dir: str = "output") -> dict:
 
     passed_cands = []
     downloaded_fallback = []
+    seen_dhashes = []
     for idx, cand in enumerate(shortlist, start=1):
         local_path = save_image_locally(cand["url"], plant_name, output_dir=output_dir, suffix=f"c{idx:02d}")
         if not local_path:
             continue
         cand = dict(cand)
         cand["local_path"] = local_path
+        img_dhash = compute_image_dhash(local_path)
+        if img_dhash:
+            cand["dhash"] = img_dhash
+            if is_duplicate_visual_hash(local_path, precomputed_hash=img_dhash):
+                print(f"   ✗ cand #{idx:02d} ({cand['source']}) rejected: visual_duplicate_in_history(dhash={img_dhash})")
+                continue
+            if any(_hamming_distance_hex(img_dhash, prev_h) <= 6 for prev_h in seen_dhashes):
+                print(f"   ✗ cand #{idx:02d} ({cand['source']}) rejected: visual_duplicate_in_batch(dhash={img_dhash})")
+                continue
+            seen_dhashes.append(img_dhash)
         ok, tech_score, metrics = score_image_technical_quality(local_path)
         cand["tech_score"] = tech_score
         cand["tech_metrics"] = metrics
@@ -979,13 +1002,9 @@ def _evaluate_plant_pool(plant_name: str, output_dir: str = "output") -> dict:
     }
 
 
-def select_amazing_plant_photo(plant_name: str, output_dir: str = "output", max_species_attempts: int = 2) -> tuple:
-    """
-    Multi-stage editorial selector: searches Unsplash/Pexels/Pixabay/iNaturalist, runs bokeh-aware
-    OpenCV quality scoring, and has Gemini Vision pick the single most breathtaking 4:5 plant photo.
-    If the first plant's top shot falls below the aesthetic bar (wow < 7.0), tries a backup plant
-    and returns the absolute best winner: (url, local_path, source, verified_plant_name, visual_notes).
-    """
+def _select_plant_candidate_result(plant_name: str, output_dir: str = "output", max_species_attempts: int = 2) -> dict:
+    """Run multi-stage editorial selection across up to max_species_attempts without writing history.txt yet."""
+    recent_lower = {p.lower() for p in _load_recent_plants(window=20)}
     tried = [plant_name]
     best_result = None
 
@@ -1012,14 +1031,38 @@ def select_amazing_plant_photo(plant_name: str, output_dir: str = "output", max_
                     f"🔁 Top shot for '{cur_plant}' was only wow={res['visual_wow']}/10 "
                     f"(below 7.0 magazine bar); trying a backup plant for an even better photo..."
                 )
-        pool_left = [p for p in PLANT_LIST if p not in tried]
+        tried_lower = {p.lower() for p in tried}
+        pool_left = [p for p in PLANT_LIST if p.lower() not in tried_lower and p.lower() not in recent_lower]
+        if not pool_left:
+            pool_left = [p for p in PLANT_LIST if p.lower() not in tried_lower]
         if not pool_left:
             break
         tried.append(random.choice(pool_left))
 
     if not best_result:
         raise RuntimeError(f"No unique HD plant image found for '{plant_name}'.")
+    return best_result
 
+
+def choose_next_plant(history_file: str = "history.txt", cooldown: int = 20) -> str:
+    """Pick a random plant from PLANT_LIST while avoiding recently posted plants."""
+    recent = {p.lower() for p in _load_recent_plants(history_file=history_file, window=cooldown)}
+    fresh_pool = [p for p in PLANT_LIST if p.lower() not in recent]
+    return random.choice(fresh_pool or PLANT_LIST)
+
+
+def select_amazing_plant_photo(plant_name: str, output_dir: str = "output", max_species_attempts: int = 2) -> tuple:
+    """
+    Multi-stage editorial selector: searches Unsplash/Pexels/Pixabay/iNaturalist, runs bokeh-aware
+    OpenCV quality scoring, and has Gemini Vision pick the single most breathtaking 4:5 plant photo.
+    If the first plant's top shot falls below the aesthetic bar (wow < 7.0), tries a backup plant
+    and returns the absolute best winner: (url, local_path, source, verified_plant_name, visual_notes).
+    """
+    best_result = _select_plant_candidate_result(
+        plant_name,
+        output_dir=output_dir,
+        max_species_attempts=max_species_attempts,
+    )
     winner = best_result["candidate"]
     save_image_to_history(winner["history_id"])
     print(
@@ -1047,20 +1090,170 @@ def search_plant_image(query: str) -> str:
     return url
 
 
-def is_duplicate_image(url_or_id: str, history_file: str = "history.txt") -> bool:
-    image_id = extract_image_id(url_or_id) if "://" in url_or_id else url_or_id.strip()
-    history_path = history_file if os.path.isabs(history_file) else os.path.join(BASE_DIR, history_file)
+def _resolve_history_path(history_file: str = "history.txt") -> str:
+    return history_file if os.path.isabs(history_file) else os.path.join(BASE_DIR, history_file)
+
+
+def _load_history_entries(history_file: str = "history.txt") -> set:
+    history_path = _resolve_history_path(history_file)
     if not os.path.exists(history_path):
-        return False
+        return set()
     with open(history_path, "r", encoding="utf-8") as f:
-        return image_id.strip() in (line.strip() for line in f.readlines())
+        return {line.strip().lower() for line in f if line.strip()}
+
+
+def _load_history_dhashes(history_file: str = "history.txt") -> list:
+    history_path = _resolve_history_path(history_file)
+    if not os.path.exists(history_path):
+        return []
+    hashes = []
+    with open(history_path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip().lower()
+            if s.startswith("dhash:") and len(s) == 22:
+                hashes.append(s[6:])
+    return hashes
+
+
+def _load_recent_plants(history_file: str = "history.txt", window: int = 20) -> list:
+    history_path = _resolve_history_path(history_file)
+    if not os.path.exists(history_path):
+        return []
+    plants = []
+    with open(history_path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s.lower().startswith("plant:"):
+                name = s[6:].strip()
+                if name:
+                    plants.append(name)
+    return plants[-window:] if window > 0 else plants
+
+
+def compute_image_dhash(image_path: str) -> str:
+    """Compute a 64-bit perceptual difference hash (16 lowercase hex chars) to catch cross-site re-uploads."""
+    if not image_path or not os.path.exists(image_path):
+        return ""
+    try:
+        img = Image.open(image_path).convert("L").resize((9, 8), Image.LANCZOS)
+        pixels = list(img.getdata())
+        if len(pixels) != 72:
+            return ""
+        bits = 0
+        for row in range(8):
+            offset = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return ""
+
+
+def _hamming_distance_hex(h1: str, h2: str) -> int:
+    if len(h1) != 16 or len(h2) != 16:
+        return 64
+    try:
+        return bin(int(h1, 16) ^ int(h2, 16)).count("1")
+    except ValueError:
+        return 64
+
+
+def is_duplicate_visual_hash(
+    image_path: str,
+    history_file: str = "history.txt",
+    max_hamming: int = 6,
+    precomputed_hash: str = "",
+) -> bool:
+    """Return True if an image matches any previously posted perceptual dHash within max_hamming bits."""
+    cur_hash = (precomputed_hash or compute_image_dhash(image_path)).strip().lower()
+    if len(cur_hash) != 16:
+        return False
+    for prev_hash in _load_history_dhashes(history_file=history_file):
+        if _hamming_distance_hex(cur_hash, prev_hash) <= max_hamming:
+            return True
+    return False
+
+
+def candidate_history_keys(cand: dict) -> list:
+    """Return all canonical deduplication IDs for a candidate (both API ID and URL-extracted photo ID)."""
+    keys = []
+    raw_hid = str(cand.get("history_id") or "").strip()
+    if raw_hid:
+        keys.append(raw_hid)
+    url = str(cand.get("url") or "").strip()
+    if url:
+        url_id = extract_image_id(url).strip()
+        if url_id and url_id.lower() not in {k.lower() for k in keys}:
+            keys.append(url_id)
+    return keys
+
+
+def is_candidate_in_history(cand: dict, local_image_path: str = "", history_file: str = "history.txt") -> bool:
+    """Final pre-publish guard checking every canonical ID and perceptual visual hash against history.txt."""
+    for key in candidate_history_keys(cand):
+        if is_duplicate_image(key, history_file=history_file):
+            return True
+    if local_image_path and is_duplicate_visual_hash(local_image_path, history_file=history_file, precomputed_hash=cand.get("dhash", "")):
+        return True
+    return False
+
+
+def record_published_history(
+    keys: list,
+    *,
+    image_path: str = "",
+    plant_name: str = "",
+    dhash: str = "",
+    history_file: str = "history.txt",
+) -> list:
+    """Append all new canonical IDs, perceptual dHash, and plant cooldown marker after a successful publish."""
+    history_path = _resolve_history_path(history_file)
+    existing = _load_history_entries(history_file=history_file)
+    to_write = []
+    for k in (keys or []):
+        clean = str(k or "").strip()
+        if clean and clean.lower() not in existing:
+            to_write.append(clean)
+            existing.add(clean.lower())
+    img_hash = (dhash or compute_image_dhash(image_path)).strip().lower()
+    if len(img_hash) == 16:
+        dhash_entry = f"dhash:{img_hash}"
+        if dhash_entry not in existing:
+            to_write.append(dhash_entry)
+            existing.add(dhash_entry)
+    clean_plant = re.sub(r"\s+", " ", str(plant_name or "").strip()).lower()
+    if clean_plant:
+        to_write.append(f"plant:{clean_plant}")
+    if to_write:
+        needs_newline = False
+        if os.path.exists(history_path) and os.path.getsize(history_path) > 0:
+            with open(history_path, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_newline = rf.read(1) != b"\n"
+        with open(history_path, "a", encoding="utf-8") as f:
+            if needs_newline:
+                f.write("\n")
+            for entry in to_write:
+                f.write(entry + "\n")
+    return to_write
+
+
+def is_duplicate_image(url_or_id: str, history_file: str = "history.txt") -> bool:
+    image_id = (extract_image_id(url_or_id) if "://" in url_or_id else url_or_id).strip().lower()
+    if not image_id:
+        return False
+    return image_id in _load_history_entries(history_file=history_file)
 
 
 def save_image_to_history(url_or_id: str, history_file: str = "history.txt"):
-    image_id = extract_image_id(url_or_id) if "://" in url_or_id else url_or_id.strip()
-    history_path = history_file if os.path.isabs(history_file) else os.path.join(BASE_DIR, history_file)
+    image_id = (extract_image_id(url_or_id) if "://" in url_or_id else url_or_id).strip()
+    if not image_id:
+        return
+    if is_duplicate_image(image_id, history_file=history_file):
+        return
+    history_path = _resolve_history_path(history_file)
     with open(history_path, "a", encoding="utf-8") as f:
-        f.write(image_id.strip() + "\n")
+        f.write(image_id + "\n")
 
 
 # Helper: limit to 30 hashtags max
@@ -1355,6 +1548,115 @@ def publish_photo(image_url: str, caption: str, *, skip_token_check: bool = Fals
     return pub_resp.json()
 
 
+def generate_info_comment(
+    plant: str,
+    *,
+    local_image_path: str = "",
+    visual_notes: str = "",
+) -> str:
+    """
+    Generates a genuinely helpful, scannable botanical quick-guide first comment
+    (scientific name, native origin, light, watering, humidity/temp, soil, pet safety, fun fact).
+    Plain text only — zero markdown symbols, zero URLs, zero hashtags.
+    """
+    visual_ctx = (
+        f"\nVisible photo details: {visual_notes.strip()}\n"
+        if visual_notes and visual_notes.strip()
+        else ""
+    )
+    prompt = f"""
+You are a friendly botanist writing the first informational comment under an Instagram photo of "{plant}" for @blurry_plant_love.{visual_ctx}
+Write a crisp, accurate, save-worthy Botanical Quick Guide with this EXACT layout:
+
+🌿 Botanical Quick Guide: {plant} (Scientific Name)
+
+• Origin: Native region & natural habitat (1 short phrase)
+• Light: Exact indoor light sweet spot
+• Water: Clear, practical watering cue (not vague advice)
+• Humidity & Temp: Ideal % range and °C / °F range
+• Soil: Best potting mix
+• Pet Safety: Clearly state "Pet-safe (non-toxic)" OR "Toxic to cats & dogs if ingested"
+
+✨ Did you know? One genuinely fascinating, accurate botanical fact about {plant}.
+
+Rules:
+- Plain text ONLY (no markdown **, *, _, `, no HTML).
+- NO URLs, NO links, NO hashtags, NO "comment below" spam.
+- Keep the entire comment under 850 characters so it reads cleanly in Instagram comments.
+- Double-check scientific name and pet toxicity carefully for accuracy.
+    """.strip()
+
+    info_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL_CHAIN[0], temperature=0.4)
+    img_list = [local_image_path] if (local_image_path and os.path.exists(local_image_path)) else None
+    response = info_llm.invoke(
+        [
+            SystemMessage(content="You are an expert botanist writing accurate, concise, plain-text Instagram plant guides."),
+            HumanMessage(content=prompt),
+        ],
+        image_paths=img_list,
+        max_image_side=768,
+    )
+    print(f"📝 Informational comment generated with {response.model_used or info_llm.model} (vision={'yes' if img_list else 'no'}).")
+    cleaned = re.sub(r"https?://\S+|www\.\S+", "", response.content.strip())
+    cleaned = re.sub(r"[*_`]", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned[:1800]
+
+
+def post_first_comment(media_id: str, comment_text: str, *, initial_delay: float = 3.0) -> dict:
+    """
+    Posts an informational first comment on a freshly published Instagram post via Graph API.
+    Retries once on transient errors; logs a clear non-fatal warning if comment scope is missing.
+    """
+    mid = str(media_id or "").strip()
+    msg = str(comment_text or "").strip()
+    if not mid or not msg:
+        return {"skipped": True, "reason": "missing media_id or comment_text"}
+    if initial_delay > 0:
+        time.sleep(initial_delay)
+
+    api_base = _meta_base_url_for_token(ACCESS_TOKEN)
+    endpoint = f"{api_base}/{mid}/comments"
+    headers = {"Authorization": f"Bearer {ACCESS_TOKEN}"}
+    payload = {"message": msg}
+
+    for attempt in range(2):
+        try:
+            resp = requests.post(endpoint, headers=headers, data=payload, timeout=HTTP_TIMEOUT)
+            if resp.status_code == 200:
+                data = resp.json()
+                print(f"💬 Informational first comment posted! comment_id={data.get('id')}")
+                return data
+            try:
+                err_body = resp.json().get("error", {})
+            except Exception:
+                err_body = {}
+            err_code = err_body.get("code")
+            err_msg = str(err_body.get("message") or resp.text[:300])
+            if attempt == 0 and (resp.status_code >= 500 or err_code in (2, 24, 9007)):
+                print(f"⏳ Comment endpoint returned transient error (HTTP {resp.status_code}, code={err_code}); retrying in 5s...")
+                time.sleep(5)
+                continue
+            safe_err = _redact_secrets(err_msg)
+            if err_code in (10, 190, 200) or "permission" in err_msg.lower() or "capability" in err_msg.lower():
+                print(
+                    f"⚠️ Skipped auto first comment due to missing Meta token permission "
+                    f"(HTTP {resp.status_code}, code={err_code}: {safe_err}). "
+                    "Add 'instagram_manage_comments' (or 'instagram_business_manage_comments') to your System User token to enable."
+                )
+                return {"skipped": True, "code": err_code, "reason": "missing_permission"}
+            print(f"⚠️ Could not post informational first comment (HTTP {resp.status_code}, code={err_code}): {safe_err}")
+            return {"skipped": True, "code": err_code, "reason": safe_err}
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(5)
+                continue
+            safe_exc = _redact_secrets(str(exc))
+            print(f"⚠️ Informational comment request failed: {safe_exc}")
+            return {"skipped": True, "reason": safe_exc}
+    return {"skipped": True, "reason": "exhausted_retries"}
+
+
 def build_query(plant_name):
     return f"{plant_name} indoor pot"
 
@@ -1554,11 +1856,35 @@ if __name__ == "__main__":
         print("✅ Instagram token health check passed.")
         sys.exit(0)
 
-    plant_name = random.choice(PLANT_LIST)
+    hist_entries = _load_history_entries()
+    hist_hashes = _load_history_dhashes()
+    recent_plants = _load_recent_plants(window=20)
+    id_count = sum(1 for e in hist_entries if not e.startswith(("dhash:", "plant:")))
+    print(
+        f"📚 Loaded history.txt: {id_count} unique posted photo IDs, "
+        f"{len(hist_hashes)} visual dHashes, {len(recent_plants)} recent plant(s) in cooldown."
+    )
+
+    plant_name = choose_next_plant(cooldown=20)
     print(f"Selected plant: {plant_name}")
 
-    image_url, local_image_path, source_name, verified_plant, visual_notes = select_amazing_plant_photo(plant_name)
-    print(f"Best image ({source_name}, plant='{verified_plant}'): {image_url}")
+    best_result = _select_plant_candidate_result(plant_name)
+    winner = best_result["candidate"]
+    image_url = winner["url"]
+    local_image_path = winner["local_path"]
+    source_name = winner["source"]
+    verified_plant = best_result["plant_name"]
+    visual_notes = best_result["visual_notes"]
+    winner_keys = candidate_history_keys(winner)
+
+    if is_candidate_in_history(winner, local_image_path):
+        raise RuntimeError(f"❌ Aborted duplicate post: candidate {winner_keys} already exists in history.txt.")
+
+    print(
+        f"✅ Final selected photo ({source_name}, plant='{verified_plant}', "
+        f"tech={winner.get('tech_score', 0):.1f}, vision={best_result['vision_score']:.2f}/10, "
+        f"keys={winner_keys}): {image_url}"
+    )
 
     caption = generate_caption(
         verified_plant,
@@ -1575,4 +1901,28 @@ if __name__ == "__main__":
 
     result = publish_photo(cloudinary_url, caption, skip_token_check=True)
     print(f"Post published: {result}")
+
+    # Record ALL canonical IDs + perceptual dHash + plant cooldown immediately after publish succeeds
+    recorded = record_published_history(
+        winner_keys,
+        image_path=local_image_path,
+        plant_name=verified_plant,
+        dhash=winner.get("dhash", ""),
+    )
+    print(f"🗂️ Saved to history.txt: {recorded}")
+
+    # Post informational botanical quick-guide as the first comment (non-fatal if comment scope missing)
+    media_id = str(result.get("id") or "").strip()
+    if media_id:
+        try:
+            info_comment = generate_info_comment(
+                verified_plant,
+                local_image_path=local_image_path,
+                visual_notes=visual_notes,
+            )
+            print(f"Generated informational comment:\n{info_comment}")
+            comment_res = post_first_comment(media_id, info_comment)
+            print(f"First comment result: {comment_res}")
+        except Exception as comment_exc:
+            print(f"⚠️ Non-fatal error while creating informational comment: {_redact_secrets(str(comment_exc))}")
 
