@@ -3,7 +3,17 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-for _mod in ("cloudinary", "cloudinary.uploader", "cv2", "numpy", "PIL", "PIL.Image", "PIL.ImageEnhance"):
+for _mod in (
+    "cloudinary",
+    "cloudinary.uploader",
+    "cv2",
+    "numpy",
+    "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.ImageEnhance",
+    "PIL.ImageFilter",
+):
     if _mod not in sys.modules:
         try:
             __import__(_mod)
@@ -166,6 +176,141 @@ class TestPlantgram(unittest.TestCase):
                 plantgram._redact_secrets("failed key=AIzaSecretValue12345!"),
                 "failed key=***!",
             )
+
+    def test_score_image_candidate_source_balance_and_species_match(self):
+        unsplash_editorial = {
+            "source": "unsplash",
+            "width": 1600,
+            "height": 2000,
+            "likes": 250,
+            "description": "sunlit monstera deliciosa fenestrated leaf in ceramic pot",
+        }
+        pixabay_inflated = {
+            "source": "pixabay",
+            "width": 1280,
+            "height": 850,
+            "likes": 5000,
+            "description": "green leaf garden background",
+        }
+        self.assertGreater(
+            plantgram.score_image_candidate(unsplash_editorial, plant_name="Monstera deliciosa"),
+            plantgram.score_image_candidate(pixabay_inflated, plant_name="Monstera deliciosa"),
+        )
+
+    def test_build_diverse_shortlist_balances_sources(self):
+        cands = [
+            {"source": "pixabay", "history_id": f"px-{i}", "score": 90 - i} for i in range(6)
+        ] + [
+            {"source": "unsplash", "history_id": f"un-{i}", "score": 80 - i} for i in range(5)
+        ] + [
+            {"source": "pexels", "history_id": f"pe-{i}", "score": 75 - i} for i in range(4)
+        ]
+        shortlist = plantgram._build_diverse_shortlist(cands, limit=9)
+        self.assertEqual(len(shortlist), 9)
+        sources = [c["source"] for c in shortlist]
+        self.assertEqual(sources.count("unsplash"), 4)
+        self.assertEqual(sources.count("pexels"), 3)
+        self.assertEqual(sources.count("pixabay"), 2)
+
+    @patch("main.build_numbered_contact_sheet", return_value="/tmp/mock_sheet.jpg")
+    @patch("main.ChatGoogleGenerativeAI.invoke")
+    def test_pick_best_image_with_vision_rejects_watermarked_candidate(self, mock_invoke, _mock_sheet):
+        mock_invoke.return_value = plantgram._GeminiResponse(
+            content="""```json
+            {
+              "scores": [
+                {
+                  "index": 1,
+                  "visual_wow": 9.8,
+                  "subject_purity": 9.0,
+                  "species_match": 9.5,
+                  "composition_4x5": 9.0,
+                  "has_watermark_or_text": true,
+                  "has_people_or_clutter": false,
+                  "detected_plant_name": "Monstera deliciosa",
+                  "visual_notes": "Has big logo watermark"
+                },
+                {
+                  "index": 2,
+                  "visual_wow": 8.9,
+                  "subject_purity": 9.2,
+                  "species_match": 8.8,
+                  "composition_4x5": 9.1,
+                  "has_watermark_or_text": false,
+                  "has_people_or_clutter": false,
+                  "detected_plant_name": "Monstera adansonii",
+                  "visual_notes": "Golden morning window light on velvety leaves"
+                }
+              ],
+              "best_index": 2,
+              "reason": "Clean sunlit editorial shot with zero watermark."
+            }
+            ```""",
+            model_used="models/gemini-2.5-flash",
+        )
+        cands = [
+            {"source": "pixabay", "local_path": "a.jpg"},
+            {"source": "unsplash", "local_path": "b.jpg"},
+        ]
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test_key_123456"}):
+            winner = plantgram.pick_best_image_with_vision(cands, "Monstera deliciosa")
+        self.assertEqual(winner["winner_idx"], 1)
+        self.assertEqual(winner["detected_plant_name"], "Monstera adansonii")
+        self.assertEqual(winner["model_used"], "models/gemini-2.5-flash")
+        self.assertFalse(winner["has_watermark_or_text"])
+
+    @patch("main.save_image_to_history")
+    @patch("main._evaluate_plant_pool")
+    def test_select_amazing_plant_photo_retries_when_below_bar(self, mock_eval, mock_save):
+        weak = {
+            "candidate": {"url": "https://ex/weak.jpg", "local_path": "w.jpg", "source": "pixabay", "history_id": "px-1", "combined_score": 55.0, "tech_score": 60.0},
+            "plant_name": "Calathea",
+            "visual_notes": "Flat dim photo",
+            "vision_score": 5.8,
+            "visual_wow": 5.5,
+            "model_used": "models/gemini-2.5-flash",
+        }
+        stunner = {
+            "candidate": {"url": "https://ex/wow.jpg", "local_path": "s.jpg", "source": "unsplash", "history_id": "un-9", "combined_score": 88.0, "tech_score": 90.0},
+            "plant_name": "Fiddle Leaf Fig",
+            "visual_notes": "Warm golden hour beam on glossy leaves",
+            "vision_score": 8.9,
+            "visual_wow": 9.2,
+            "model_used": "models/gemini-2.5-flash",
+        }
+        mock_eval.side_effect = [weak, stunner]
+        url, local_path, source, verified_plant, notes = plantgram.select_amazing_plant_photo("Calathea", max_species_attempts=2)
+        self.assertEqual(url, "https://ex/wow.jpg")
+        self.assertEqual(local_path, "s.jpg")
+        self.assertEqual(source, "unsplash")
+        self.assertEqual(verified_plant, "Fiddle Leaf Fig")
+        self.assertIn("golden hour", notes)
+        mock_save.assert_called_once_with("un-9")
+
+    @patch("main.requests.post")
+    def test_gemini_invoke_skips_thought_parts_and_falls_back(self, mock_post):
+        r404 = MagicMock(status_code=404, text="not found")
+        r200 = MagicMock(status_code=200)
+        r200.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "internal chain of thought", "thought": True},
+                        {"text": '{"ok": true}'},
+                    ]
+                }
+            }]
+        }
+        mock_post.side_effect = [r404, r200]
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test_key_123456"}):
+            client = plantgram.ChatGoogleGenerativeAI(model="models/gemini-3.5-flash")
+            res = client.invoke([plantgram.HumanMessage("hi")], response_mime_type="application/json")
+        self.assertEqual(res.content, '{"ok": true}')
+        self.assertEqual(res.model_used, "models/gemini-2.5-flash")
+
+    def test_plant_list_has_no_ambiguous_bare_nouns(self):
+        ambiguous = {"Spider", "Air", "Swiss Cheese", "Lipstick", "Banana", "Zebra", "Panda", "Ghost", "Ice", "Cast Iron", "Prayer", "Nerve", "Money", "Jade", "Friendship", "Ti"}
+        self.assertFalse(ambiguous.intersection(set(plantgram.PLANT_LIST)))
 
 
 if __name__ == "__main__":

@@ -1,3 +1,7 @@
+import base64
+import io
+import json
+import math
 import os
 import re
 import sys
@@ -10,7 +14,7 @@ import cloudinary
 import cloudinary.uploader
 import cv2
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 # Load environment variables (local dev only; in CI values come from GitHub Secrets)
 load_dotenv()
@@ -20,6 +24,14 @@ GRAPH_API_VERSION = "v22.0"
 BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 IG_GRAPH_URL = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
 HTTP_TIMEOUT = 60
+
+GEMINI_MODEL_CHAIN = (
+    "models/gemini-3.5-flash",
+    "models/gemini-2.5-flash",
+    "models/gemini-2.0-flash",
+    "models/gemini-flash-latest",
+    "models/gemini-flash-lite-latest",
+)
 
 _SECRET_ENV_KEYS = (
     "IG_ACCESS_TOKEN",
@@ -59,6 +71,24 @@ def _meta_base_url_for_token(token: str) -> str:
     return IG_GRAPH_URL if str(token or "").strip().startswith("IG") else BASE_URL
 
 
+def _encode_image_for_gemini(image_path: str, max_side: int = 1152, quality: int = 84) -> str:
+    """Load an image, downscale smoothly to max_side, and return base64-encoded JPEG string."""
+    img = Image.open(image_path).convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = str(raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
 class SystemMessage:
     def __init__(self, content: str):
         self.content = content
@@ -70,86 +100,123 @@ class HumanMessage:
 
 
 class _GeminiResponse:
-    def __init__(self, content: str):
+    def __init__(self, content: str, model_used: str = ""):
         self.content = content
+        self.model_used = model_used
 
 
 class ChatGoogleGenerativeAI:
-    def __init__(self, model: str = "models/gemini-flash-lite-latest", temperature: float = 0.7):
+    def __init__(self, model: str = GEMINI_MODEL_CHAIN[0], temperature: float = 0.7):
         self.model = model if model.startswith("models/") else f"models/{model}"
         self.temperature = temperature
 
-    def invoke(self, messages: list) -> _GeminiResponse:
-        api_key = os.getenv("GOOGLE_API_KEY")
+    def invoke(
+        self,
+        messages: list,
+        *,
+        image_paths: list = None,
+        response_mime_type: str = "",
+        max_image_side: int = 1152,
+    ) -> _GeminiResponse:
+        api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
         if not api_key:
             raise ValueError("GOOGLE_API_KEY environment variable is not set.")
         sys_parts = [m.content for m in messages if isinstance(m, SystemMessage)]
         user_parts = [m.content for m in messages if not isinstance(m, SystemMessage)]
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": "\n\n".join(user_parts)}]}],
-            "generationConfig": {"temperature": self.temperature},
+        content_parts: list = [{"text": "\n\n".join(user_parts)}]
+        for img_path in (image_paths or []):
+            if img_path and os.path.exists(img_path):
+                b64 = _encode_image_for_gemini(img_path, max_side=max_image_side)
+                content_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+
+        gen_cfg: dict = {"temperature": self.temperature}
+        if response_mime_type:
+            gen_cfg["responseMimeType"] = response_mime_type
+        payload: dict = {
+            "contents": [{"role": "user", "parts": content_parts}],
+            "generationConfig": gen_cfg,
         }
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+
         headers = {"x-goog-api-key": api_key}
-        for candidate_model in (self.model, "models/gemini-3.1-flash-lite", "models/gemini-flash-latest"):
+        candidates = list(dict.fromkeys([self.model, *GEMINI_MODEL_CHAIN]))
+        last_resp = None
+        last_exc = None
+        for candidate_model in candidates:
             url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
-            resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
-            if resp.status_code == 404:
-                continue
-            resp.raise_for_status()
-            data = resp.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return _GeminiResponse(text)
-        resp.raise_for_status()
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
+                last_resp = resp
+                if resp.status_code in (400, 404, 429, 500, 503, 504):
+                    print(f"ℹ️ Gemini model {candidate_model} returned HTTP {resp.status_code}; trying fallback...")
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                parts = data["candidates"][0]["content"].get("parts", [])
+                non_thought = "".join(
+                    p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                ).strip()
+                text = non_thought or str(parts[0].get("text", "")).strip()
+                if not text:
+                    raise ValueError("Empty response text from Gemini")
+                return _GeminiResponse(text, model_used=candidate_model)
+            except Exception as exc:
+                last_exc = exc
+                print(f"ℹ️ Gemini model {candidate_model} failed ({_redact_secrets(str(exc))[:140]}); trying fallback...")
+        if last_resp is not None:
+            raise RuntimeError(
+                f"All Gemini models failed (last HTTP {last_resp.status_code}: {_redact_secrets(last_resp.text[:220])})"
+            )
+        raise RuntimeError(f"All Gemini models failed: {_redact_secrets(str(last_exc))}")
 
 
-# Initialize Gemini Chat Model
+# Initialize upgraded multimodal Gemini model (with automatic fallback chain)
 llm = ChatGoogleGenerativeAI(
-    model="models/gemini-flash-lite-latest",
-    temperature=0.7
+    model=GEMINI_MODEL_CHAIN[0],
+    temperature=0.65,
 )
 
 
-# List of popular plants
+# List of popular plants (unambiguous botanical names so stock APIs never return spiders, pans, or fruit!)
 PLANT_LIST = [
     "Monstera deliciosa", "Fiddle Leaf Fig", "Snake Plant", "Peace Lily",
-    "Spider", "ZZ Plant", "Pothos Plant", "Rubber Plant",
-    "Philodendron", "Succulent", "Aloe Vera",
+    "Spider Plant", "ZZ Plant", "Pothos Plant", "Rubber Plant",
+    "Philodendron", "Echeveria Succulent", "Aloe Vera",
     "Chinese Evergreen", "Dieffenbachia", "Boston Fern", "Areca Palm",
-    "Bamboo Palm", "Dracaena Marginata", "Calathea", "Croton",
-    "Jade", "English Ivy", "Anthurium", "Kalanchoe",
-    "Begonia", "Cast Iron", "Prayer", "Schefflera",
-    "Asparagus Fern", "Peperomia", "Aglaonema", "Hoya",
-    "String of Pearls", "String of Hearts", "Oxalis", "Air",
-    "Moth Orchid", "Nerve", "Lucky Bamboo", "Money",
-    "Cactus", "Swiss Cheese", "Tropical Pitcher",
+    "Bamboo Palm", "Dracaena Marginata", "Calathea", "Croton Plant",
+    "Jade Plant", "English Ivy", "Anthurium", "Kalanchoe",
+    "Begonia", "Cast Iron Plant", "Prayer Plant", "Schefflera",
+    "Asparagus Fern", "Peperomia", "Aglaonema", "Hoya Plant",
+    "String of Pearls", "String of Hearts", "Oxalis Plant", "Air Plant Tillandsia",
+    "Moth Orchid", "Nerve Plant", "Lucky Bamboo", "Money Plant",
+    "Indoor Cactus", "Swiss Cheese Plant", "Tropical Pitcher Plant",
     "African Violet", "Parlor Palm", "Maidenhair Fern",
-    "Silver Satin Pothos", "Echeveria", "Yucca", "Sansevieria Cylindrica",
-    "Variegated Monstera", "Alocasia Polly", "Raven ZZ", "Fatsia Japonica",
-    "Lipstick", "Dischidia", "Tradescantia", "Banana",
-    "Elephant Ear", "Tillandsia Xerographica", "Staghorn Fern",
+    "Silver Satin Pothos", "Echeveria", "Yucca Plant", "Sansevieria Cylindrica",
+    "Variegated Monstera", "Alocasia Polly", "Raven ZZ Plant", "Fatsia Japonica",
+    "Lipstick Plant", "Dischidia", "Tradescantia", "Dwarf Banana Plant",
+    "Elephant Ear Plant", "Tillandsia Xerographica", "Staghorn Fern",
     "Homalomena", "Caladium", "Epipremnum Cebu Blue", "Philodendron Pink Princess",
     "Philodendron Gloriosum", "Philodendron Melanochrysum",
-    "Monstera Adansonii", "Syngonium", "Senecio", "Tacca Chantrieri (Bat)",
-    "Bonsai Tree", "Lithops (Living Stones)", "Maranta Leuconeura (Red Prayer)",
-    "Coleus", "Dumb Cane", "Mimosa Pudica (Sensitive)",
+    "Monstera Adansonii", "Syngonium", "Senecio Succulent", "Bat Flower Plant",
+    "Bonsai Tree", "Lithops Living Stones", "Maranta Red Prayer Plant",
+    "Coleus", "Dumb Cane Plant", "Mimosa Pudica Sensitive Plant",
     "String of Dolphins", "String of Bananas", "Senecio Rowleyanus",
     "Rhipsalis", "Velvet Philodendron", "Scindapsus Pictus", "Pilea Peperomioides",
-    "Pilea Moon Valley", "Aeschynanthus", "Nephrolepis exaltata", "Aralia",
-    "Clusia Rosea", "Zebra", "Moon Cactus", "Bromeliad", "Torch Ginger",
+    "Pilea Moon Valley", "Aeschynanthus", "Nephrolepis exaltata", "Aralia Plant",
+    "Clusia Rosea", "Zebra Plant", "Moon Cactus", "Bromeliad", "Torch Ginger",
     "Sago Palm", "Kentia Palm", "Lady Palm", "Norfolk Island Pine",
-    "Ponytail Palm", "Umbrella Tree", "Norfolk Pine", "Bird’s Nest Fern",
-    "Bleeding Heart", "Coral Cactus", "Creeping Jenny", "Crown of Thorns",
-    "Desert Rose", "Fatshedera", "Flamingo Flower", "Foxtail Fern",
-    "Friendship", "Ghost", "Gloxinia", "Golden Barrel Cactus",
-    "Golden Pothos", "Hardy Hibiscus", "Hibiscus", "Ice",
-    "Indian Laurel Fig", "Kangaroo Paw", "Kangaroo Vine", "Kumquat Tree",
-    "Mexican Feather Grass", "Mexican Snowball", "Night Blooming Jasmine",
-    "Oleander", "Panda", "Passion Flower", "Persian Shield",
+    "Ponytail Palm", "Umbrella Tree Plant", "Norfolk Pine", "Bird’s Nest Fern",
+    "Bleeding Heart Flower", "Coral Cactus", "Creeping Jenny", "Crown of Thorns",
+    "Desert Rose Plant", "Fatshedera", "Flamingo Flower", "Foxtail Fern",
+    "Friendship Plant", "Ghost Plant Succulent", "Gloxinia", "Golden Barrel Cactus",
+    "Golden Pothos", "Hardy Hibiscus", "Hibiscus Flower", "Ice Plant Succulent",
+    "Indian Laurel Fig", "Kangaroo Paw Plant", "Kangaroo Vine", "Kumquat Tree",
+    "Mexican Feather Grass", "Mexican Snowball Succulent", "Night Blooming Jasmine",
+    "Oleander", "Panda Plant", "Passion Flower", "Persian Shield Plant",
     "Red Edged Dracaena", "Rosary Vine", "Royal Poinciana",
-    "Sacred Lotus", "Sweetheart Hoya", "Ti", "Traveler’s Palm",
-    "Trumpet Vine", "Vinca", "Watermelon Peperomia", "Weeping Fig",
+    "Sacred Lotus", "Sweetheart Hoya", "Ti Plant", "Traveler’s Palm",
+    "Trumpet Vine", "Vinca Flower", "Watermelon Peperomia", "Weeping Fig",
     "White Bird of Paradise", "White Jasmine", "Wild Ginger", "Wisteria"
 ]
 
@@ -239,16 +306,35 @@ HOOK_LIST = [
 
 BANNED_IMAGE_KEYWORDS = {
     "illustration", "vector", "drawing", "artificial", "render", "3d", "toy",
-    "fake", "vessel", "cartoon", "clipart", "logo", "text", "watermark",
+    "fake", "plastic", "vessel", "cartoon", "clipart", "logo", "text", "watermark",
+    "mockup", "frame mockup", "collage", "infographic", "banner", "quote", "meme",
+    "sale", "poster", "seamless", "pattern", "wallpaper text", "silhouette",
+    "dead", "wilted", "withered", "dried", "brown leaf", "disease", "pesticide",
+    "bug", "insect", "arachnid", "selfie", "laptop", "computer", "office desk",
+    "keyboard", "smartphone", "phone screen", "wedding dress", "empty pot",
+    "cutout", "isolated on white", "white background", "studio cutout",
 }
 PLANT_KEYWORDS = {
-    "plant", "leaf", "leaves", "foliage", "greenery", "houseplant",
+    "plant", "leaf", "leaves", "foliage", "greenery", "houseplant", "flora",
     "indoor", "pot", "potted", "planter", "botanical", "succulent", "fern", "cactus",
+    "flower", "bloom", "blossom", "petal", "orchid", "palm", "bonsai", "ivy", "vine",
+    "lily", "lotus", "hibiscus", "jasmine", "wisteria", "monstera", "philodendron",
+    "calathea", "alocasia", "pothos", "peperomia", "hoya", "begonia", "anthurium",
+    "aloe", "eucalyptus", "greenhouse", "terracotta", "garden", "tropical", "stem",
 }
 AESTHETIC_BONUS_KEYWORDS = {
-    "sunlight", "window", "minimalist", "aesthetic", "monstera", "living room",
-    "ceramic", "terracotta", "morning light", "close up", "macro",
+    "sunlight", "sunbeam", "golden hour", "morning light", "window", "minimalist",
+    "aesthetic", "monstera", "living room", "ceramic", "terracotta", "dew",
+    "water drop", "close up", "macro", "bokeh", "shadow", "lush", "botanical",
+    "variegated", "velvet", "greenhouse", "conservatory", "jungle", "blooming",
 }
+_SOURCE_QUALITY_BONUS = {
+    "unsplash": 10.0,
+    "pexels": 9.0,
+    "pixabay": 4.0,
+    "inaturalist": 2.0,
+}
+_STOP_PLANT_WORDS = {"plant", "indoor", "flower", "tree", "leaf", "dwarf", "wild", "living"}
 
 
 def _is_valid_plant_metadata(text: str) -> bool:
@@ -260,53 +346,87 @@ def _is_valid_plant_metadata(text: str) -> bool:
     return any(good in lower for good in PLANT_KEYWORDS)
 
 
-def score_image_candidate(cand: dict) -> float:
+def _species_match_bonus(desc: str, plant_name: str) -> float:
+    """Reward candidates whose title/alt/tags explicitly match the requested plant species."""
+    if not desc or not plant_name:
+        return 0.0
+    desc_low = desc.lower()
+    if plant_name.lower() in desc_low:
+        return 18.0
+    tokens = [
+        t for t in re.findall(r"[a-z]{3,}", plant_name.lower())
+        if t not in _STOP_PLANT_WORDS
+    ]
+    if not tokens:
+        return 0.0
+    hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}", desc_low))
+    return min(hits * 7.0, 16.0)
+
+
+def score_image_candidate(cand: dict, plant_name: str = "") -> float:
     """
-    Fast, zero-download heuristic score (0..100+) prioritizing:
+    Balanced zero-download heuristic score prioritizing:
     1. Instagram 4:5 portrait aspect ratio (height/width ~ 1.25)
     2. High resolution (>= 1080px wide)
-    3. Community likes/downloads (Unsplash/Pixabay social proof)
-    4. Botanical/aesthetic keyword relevance
+    3. Log-scaled social proof (prevents generic high-download Pixabay photos burying Unsplash/Pexels)
+    4. Editorial source quality + species relevance + aesthetic lighting keywords
     """
     w = cand.get("width") or 1000
     h = cand.get("height") or 1250
     ratio = h / max(w, 1)
 
-    # Best score near 1.25 (4:5 portrait); penalize landscape (< 0.95)
+    # Best score near 1.25 (4:5 portrait); penalize landscape (< 0.95) and extreme tall strips (> 2.1)
     if ratio < 0.95:
         aspect_score = -25.0
+    elif ratio > 2.1:
+        aspect_score = max(0.0, 18.0 - (ratio - 2.1) * 15.0)
     else:
-        aspect_score = max(0.0, 35.0 - abs(ratio - 1.25) * 30.0)
+        aspect_score = max(0.0, 35.0 - abs(ratio - 1.25) * 28.0)
 
-    res_score = min(w / 1080.0, 1.5) * 20.0
-    likes = cand.get("likes") or 0
-    popularity_score = min(likes, 4000) / 80.0  # up to +50 pts
+    min_dim = min(w, h)
+    res_score = min(min_dim / 1080.0, 1.5) * 20.0
+    if min_dim < 750:
+        res_score -= 18.0
+
+    likes = max(0, cand.get("likes") or 0)
+    popularity_score = min(math.log1p(likes) * 3.6, 26.0)
+
+    src = str(cand.get("source") or "").lower()
+    source_score = _SOURCE_QUALITY_BONUS.get(src, 0.0)
 
     desc = (cand.get("description") or "").lower()
     aesthetic_hits = sum(1 for kw in AESTHETIC_BONUS_KEYWORDS if kw in desc)
-    keyword_score = min(aesthetic_hits * 4.0, 16.0)
+    keyword_score = min(aesthetic_hits * 3.5, 16.0)
+    species_score = _species_match_bonus(desc, plant_name)
 
-    return aspect_score + res_score + popularity_score + keyword_score
+    return aspect_score + res_score + popularity_score + source_score + keyword_score + species_score
 
 
 def fetch_unsplash_candidates(search_term: str, per_page: int = 30) -> list:
-    key = os.getenv("UNSPLASH_ACCESS_KEY")
+    key = (os.getenv("UNSPLASH_ACCESS_KEY") or "").strip()
     if not key:
         return []
+    headers = {"Authorization": f"Client-ID {key}", "Accept-Version": "v1"}
     params = {
         "query": search_term,
-        "client_id": key,
         "per_page": per_page,
         "orientation": "portrait",
         "content_filter": "high",
+        "order_by": "relevant",
     }
     try:
-        resp = requests.get("https://api.unsplash.com/search/photos", params=params, timeout=15)
+        resp = requests.get("https://api.unsplash.com/search/photos", headers=headers, params=params, timeout=15)
         if resp.status_code != 200:
             return []
         out = []
         for img in resp.json().get("results", []):
-            url_hd = (img.get("urls") or {}).get("regular") or (img.get("urls") or {}).get("full")
+            urls = img.get("urls") or {}
+            raw_u = urls.get("raw")
+            if raw_u:
+                sep = "&" if "?" in raw_u else "?"
+                url_hd = f"{raw_u}{sep}w=1600&q=90&auto=format&fit=max"
+            else:
+                url_hd = urls.get("regular") or urls.get("full")
             if not url_hd or is_duplicate_image(url_hd):
                 continue
             alt = img.get("alt_description") or ""
@@ -315,8 +435,12 @@ def fetch_unsplash_candidates(search_term: str, per_page: int = 30) -> list:
             meta = f"{alt} {desc} {tags_text}"
             if not _is_valid_plant_metadata(meta):
                 continue
+            pid = f"unsplash-{img.get('id')}" if img.get("id") else extract_image_id(url_hd)
+            if is_duplicate_image(pid):
+                continue
             out.append({
                 "url": url_hd,
+                "history_id": pid,
                 "width": img.get("width") or 1080,
                 "height": img.get("height") or 1350,
                 "likes": img.get("likes") or 0,
@@ -325,12 +449,12 @@ def fetch_unsplash_candidates(search_term: str, per_page: int = 30) -> list:
             })
         return out
     except Exception as e:
-        print(f"⚠️ Unsplash error: {e}")
+        print(f"⚠️ Unsplash error: {_redact_secrets(str(e))}")
         return []
 
 
 def fetch_pexels_candidates(search_term: str, per_page: int = 30) -> list:
-    key = os.getenv("PEXELS_API_KEY")
+    key = (os.getenv("PEXELS_API_KEY") or "").strip()
     if not key:
         return []
     headers = {"Authorization": key}
@@ -340,7 +464,7 @@ def fetch_pexels_candidates(search_term: str, per_page: int = 30) -> list:
         if resp.status_code != 200:
             return []
         out = []
-        for photo in resp.json().get("photos", []):
+        for idx, photo in enumerate(resp.json().get("photos", [])):
             src = photo.get("src") or {}
             url_hd = src.get("large2x") or src.get("original")
             if not url_hd or is_duplicate_image(url_hd):
@@ -348,22 +472,24 @@ def fetch_pexels_candidates(search_term: str, per_page: int = 30) -> list:
             desc = photo.get("alt") or ""
             if not _is_valid_plant_metadata(desc):
                 continue
+            # Preserve Pexels editorial relevance rank with synthetic engagement weight
+            est_likes = max(60, 400 - idx * 14)
             out.append({
                 "url": url_hd,
                 "width": photo.get("width") or 1080,
                 "height": photo.get("height") or 1350,
-                "likes": 40,
+                "likes": est_likes,
                 "description": desc,
                 "source": "pexels",
             })
         return out
     except Exception as e:
-        print(f"⚠️ Pexels error: {e}")
+        print(f"⚠️ Pexels error: {_redact_secrets(str(e))}")
         return []
 
 
 def fetch_pixabay_candidates(search_term: str, per_page: int = 30) -> list:
-    key = os.getenv("PIXABAY_API_KEY")
+    key = (os.getenv("PIXABAY_API_KEY") or "").strip()
     if not key:
         return []
     params = {
@@ -371,6 +497,9 @@ def fetch_pixabay_candidates(search_term: str, per_page: int = 30) -> list:
         "q": search_term,
         "image_type": "photo",
         "orientation": "vertical",
+        "min_width": 800,
+        "min_height": 900,
+        "editors_choice": "false",
         "safesearch": "true",
         "per_page": per_page,
     }
@@ -380,7 +509,7 @@ def fetch_pixabay_candidates(search_term: str, per_page: int = 30) -> list:
             return []
         out = []
         for hit in resp.json().get("hits", []):
-            url_hd = hit.get("largeImageURL") or hit.get("fullHDURL")
+            url_hd = hit.get("fullHDURL") or hit.get("largeImageURL")
             if not url_hd:
                 continue
             pid = f"pixabay-{hit.get('id')}"
@@ -389,7 +518,7 @@ def fetch_pixabay_candidates(search_term: str, per_page: int = 30) -> list:
             tags = hit.get("tags") or ""
             if not _is_valid_plant_metadata(tags):
                 continue
-            likes = (hit.get("likes") or 0) + (hit.get("downloads") or 0) // 25
+            likes = (hit.get("likes") or 0) + (hit.get("downloads") or 0) // 100
             out.append({
                 "url": url_hd,
                 "history_id": pid,
@@ -401,7 +530,7 @@ def fetch_pixabay_candidates(search_term: str, per_page: int = 30) -> list:
             })
         return out
     except Exception as e:
-        print(f"⚠️ Pixabay error: {e}")
+        print(f"⚠️ Pixabay error: {_redact_secrets(str(e))}")
         return []
 
 
@@ -415,6 +544,7 @@ def fetch_inaturalist_candidates(plant_name: str, per_page: int = 12) -> list:
         "quality_grade": "research",
         "photos": "true",
         "photo_license": "cc0,cc-by",
+        "order_by": "votes",
         "per_page": per_page,
     }
     try:
@@ -443,49 +573,307 @@ def fetch_inaturalist_candidates(plant_name: str, per_page: int = 12) -> list:
                 })
         return out
     except Exception as e:
-        print(f"⚠️ iNaturalist error: {e}")
+        print(f"⚠️ iNaturalist error: {_redact_secrets(str(e))}")
         return []
 
 
-def check_image_aesthetics(image_path: str) -> bool:
+def _build_diverse_shortlist(candidates: list, limit: int = 9) -> list:
+    """Select a source-diverse shortlist (Unsplash + Pexels + Pixabay + iNaturalist) so one source never dominates."""
+    quotas = (("unsplash", 4), ("pexels", 3), ("pixabay", 2), ("inaturalist", 1))
+    ranked = sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
+    picked = []
+    picked_ids = set()
+    for src, quota in quotas:
+        count = 0
+        for c in ranked:
+            if c.get("source") == src and c.get("history_id") not in picked_ids:
+                picked.append(c)
+                picked_ids.add(c.get("history_id"))
+                count += 1
+                if count >= quota or len(picked) >= limit:
+                    break
+        if len(picked) >= limit:
+            break
+    for c in ranked:
+        if len(picked) >= limit:
+            break
+        if c.get("history_id") not in picked_ids:
+            picked.append(c)
+            picked_ids.add(c.get("history_id"))
+    return picked
+
+
+def score_image_technical_quality(image_path: str) -> tuple:
     """
-    Fast (<0.15s) OpenCV quality gate: rejects blurry, tiny, or poorly exposed photos.
+    Bokeh-friendly OpenCV quality analyzer returning (passed, tech_score_0_100, metrics).
+    Evaluates center subject sharpness (so creamy shallow-DOF bokeh backgrounds are rewarded,
+    not rejected!), resolution, dynamic range, white-cutout detection, and botanical color richness.
     """
     img = cv2.imread(image_path)
     if img is None:
-        return False
+        return False, 0.0, {"reason": "unreadable"}
     h, w = img.shape[:2]
-    if min(w, h) < 700:
-        return False
+    min_dim = min(w, h)
+    if min_dim < 720:
+        return False, 0.0, {"reason": f"low_res({w}x{h})"}
+
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     mean_luma = float(np.mean(gray))
-    if mean_luma < 35.0 or mean_luma > 235.0:
-        return False
-    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    return sharpness >= 35.0
+    if mean_luma < 36.0 or mean_luma > 228.0:
+        return False, 0.0, {"reason": f"bad_exposure(luma={mean_luma:.1f})"}
+
+    dark_clip = float(np.mean(gray < 10))
+    white_clip = float(np.mean(gray > 247))
+    if dark_clip > 0.22 or white_clip > 0.28:
+        return False, 0.0, {"reason": f"clipped(dark={dark_clip:.2f},white={white_clip:.2f})"}
+
+    # Reject sterile white-background e-commerce cutouts
+    border_px = np.concatenate([
+        gray[: max(4, h // 15), :].ravel(),
+        gray[-max(4, h // 15) :, :].ravel(),
+        gray[:, : max(4, w // 15)].ravel(),
+        gray[:, -max(4, w // 15) :].ravel(),
+    ])
+    white_border_ratio = float(np.mean(border_px > 245))
+    if white_border_ratio > 0.52:
+        return False, 0.0, {"reason": f"white_cutout(border={white_border_ratio:.2f})"}
+
+    # Normalize to 900px long side so Laplacian variance is comparable across 1080p vs 4K photos
+    scale = 900.0 / max(w, h, 1)
+    gray_n = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else gray
+    nh, nw = gray_n.shape[:2]
+    y0, y1 = int(nh * 0.20), int(nh * 0.80)
+    x0, x1 = int(nw * 0.20), int(nw * 0.80)
+    center_sharp = float(cv2.Laplacian(gray_n[y0:y1, x0:x1], cv2.CV_64F).var())
+    full_sharp = float(cv2.Laplacian(gray_n, cv2.CV_64F).var())
+    eff_sharp = max(center_sharp, full_sharp)
+    if eff_sharp < 28.0:
+        return False, 0.0, {"reason": f"blurry(center={center_sharp:.1f},full={full_sharp:.1f})"}
+
+    p05, p95 = float(np.percentile(gray, 5)), float(np.percentile(gray, 95))
+    dyn_range = p95 - p05
+    if dyn_range < 55.0:
+        return False, 0.0, {"reason": f"flat_contrast(dr={dyn_range:.1f})"}
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    mean_sat = float(np.mean(sat))
+    green_ratio = float(np.mean((hue >= 28) & (hue <= 96) & (sat >= 30) & (val >= 28)))
+    floral_ratio = float(np.mean(((hue <= 22) | (hue >= 130)) & (sat >= 45) & (val >= 45)))
+    botanical_ratio = min(1.0, green_ratio + floral_ratio)
+
+    # Composite 0..100 technical score
+    sharp_pts = min(math.log1p(eff_sharp) / math.log1p(450.0), 1.0) * 30.0
+    bokeh_ratio = center_sharp / max(full_sharp, 1.0)
+    bokeh_pts = min(max(bokeh_ratio - 0.9, 0.0) * 14.0, 12.0)
+    dr_pts = min(max(dyn_range - 55.0, 0.0) / 145.0, 1.0) * 20.0
+    exp_pts = max(0.0, 14.0 - abs(mean_luma - 122.0) * 0.16)
+    color_pts = min(botanical_ratio / 0.45, 1.0) * 16.0 + (4.0 if 38.0 <= mean_sat <= 155.0 else 0.0)
+    res_pts = min(min_dim / 1200.0, 1.0) * 8.0
+    tech_score = round(sharp_pts + bokeh_pts + dr_pts + exp_pts + color_pts + res_pts, 1)
+
+    metrics = {
+        "dims": f"{w}x{h}",
+        "luma": round(mean_luma, 1),
+        "dr": round(dyn_range, 1),
+        "center_sharp": round(center_sharp, 1),
+        "bokeh_ratio": round(bokeh_ratio, 2),
+        "botanical_pct": round(botanical_ratio * 100.0, 1),
+    }
+    return True, tech_score, metrics
 
 
-def select_best_plant_image(plant_name: str, output_dir: str = "output") -> tuple:
+def check_image_aesthetics(image_path: str) -> bool:
+    """Backwards-compatible boolean OpenCV aesthetic quality gate."""
+    passed, _, _ = score_image_technical_quality(image_path)
+    return passed
+
+
+def build_numbered_contact_sheet(
+    image_paths: list,
+    out_path: str,
+    tile_w: int = 384,
+    tile_h: int = 480,
+) -> str:
+    """Compose up to 6 vertical 4:5 candidate photos into one crisp numbered 3x2 JPEG contact sheet."""
+    n = min(len(image_paths), 6)
+    cols = 3 if n >= 3 else max(1, n)
+    rows = (n + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), (18, 18, 18))
+    draw = ImageDraw.Draw(sheet)
+    for idx, path in enumerate(image_paths[:n]):
+        r, c = divmod(idx, cols)
+        try:
+            im = Image.open(path).convert("RGB")
+            iw, ih = im.size
+            target_r = tile_w / float(tile_h)
+            if (iw / max(ih, 1)) > target_r:
+                nw = int(ih * target_r)
+                x0 = (iw - nw) // 2
+                im = im.crop((x0, 0, x0 + nw, ih))
+            else:
+                nh = int(iw / target_r)
+                y0 = (ih - nh) // 2
+                im = im.crop((0, y0, iw, y0 + nh))
+            im = im.resize((tile_w, tile_h), Image.LANCZOS)
+        except Exception:
+            im = Image.new("RGB", (tile_w, tile_h), (40, 40, 40))
+        ox, oy = c * tile_w, r * tile_h
+        sheet.paste(im, (ox, oy))
+        draw.rectangle([ox + 10, oy + 10, ox + 76, oy + 56], fill=(0, 0, 0), outline=(255, 220, 70), width=3)
+        try:
+            draw.text((ox + 22, oy + 18), f"#{idx + 1}", fill=(255, 230, 90), font_size=26)
+        except TypeError:
+            draw.text((ox + 28, oy + 24), f"#{idx + 1}", fill=(255, 230, 90))
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    sheet.save(out_path, format="JPEG", quality=85, optimize=True)
+    return out_path
+
+
+def pick_best_image_with_vision(
+    candidates: list,
+    plant_name: str,
+    output_dir: str = "output",
+) -> dict:
     """
-    Gathers free plant photos from Unsplash, Pexels, Pixabay (and iNaturalist fallback),
-    ranks them in <1s by 4:5 portrait fit, resolution, and popularity, and verifies the top
-    candidate with a fast OpenCV sharpness/exposure check before recording it in history.txt.
-    Returns (selected_url, local_path, source_name).
+    Use Gemini Vision as an editorial Instagram botanical art director to judge up to 6
+    side-by-side candidates on a numbered contact sheet in a single API call.
+    Returns dict with keys: winner_idx (0-based or None), composite_score, visual_wow,
+    detected_plant_name, visual_notes, model_used, reason.
     """
+    if not candidates or not (os.getenv("GOOGLE_API_KEY") or "").strip():
+        return {}
+    shortlist = candidates[:6]
+    sheet_path = os.path.join(output_dir, "_vision_jury_sheet.jpg")
+    try:
+        build_numbered_contact_sheet([c["local_path"] for c in shortlist], sheet_path)
+    except Exception as exc:
+        print(f"⚠️ Could not build vision contact sheet ({exc}); using technical score.")
+        return {}
+
+    meta_lines = "\n".join(
+        f"- #{i + 1} ({c['source']}, tech={c.get('tech_score', 0):.0f}): {str(c.get('description', ''))[:100]}"
+        for i, c in enumerate(shortlist)
+    )
+    prompt = f"""You are the Head Photo Editor for @blurry_plant_love, an ultra-aesthetic viral botanical Instagram page (think Kinfolk / Architectural Digest plant photography).
+
+Look at this numbered contact sheet of {len(shortlist)} vertical plant photos labeled #1 to #{len(shortlist)}.
+Target plant: "{plant_name}".
+Metadata hints:
+{meta_lines}
+
+Score EVERY photo (#1..#{len(shortlist)}) strictly from 1 to 10:
+- visual_wow (1-10): Scroll-stopping beauty! Gorgeous natural/golden-hour window light, lush healthy glossy/velvety foliage or vibrant blooms, creamy depth-of-field bokeh, cohesive clean aesthetic background. Be STRICT — ordinary flat snapshots are 4-6; only magazine-worthy stunners deserve 8-10!
+- subject_purity (1-10): The plant IS the unmistakable hero. Penalize heavily if messy room clutter, people/faces/hands dominating frame, ugly plastic nursery tags, dead/brown/yellowing leaves, or sterile white cutout backgrounds appear.
+- species_match (1-10): How accurately does the visible plant match "{plant_name}"?
+- composition_4x5 (1-10): Well-framed vertical 4:5 Instagram composition (not awkwardly cropped or tilted).
+- has_watermark_or_text (bool): true if ANY visible text, watermark, logo, or border frame appears.
+- has_people_or_clutter (bool): true if a person, awkward hand, laptop, trash, or distracting clutter ruins the shot.
+- detected_plant_name (string): The ACTUAL common plant name clearly visible in this photo (e.g. "Monstera Deliciosa", "White Moth Orchid", "Golden Pothos").
+- visual_notes (string): 6-14 vivid words describing what makes THIS photo visually special (lighting, pot material, leaf texture, blooms, dew drops, shadows).
+
+Return ONLY valid JSON:
+{{
+  "scores": [
+    {{
+      "index": 1,
+      "visual_wow": 8,
+      "subject_purity": 9,
+      "species_match": 9,
+      "composition_4x5": 8,
+      "has_watermark_or_text": false,
+      "has_people_or_clutter": false,
+      "detected_plant_name": "{plant_name}",
+      "visual_notes": "Sunbeams across glossy fenestrated leaves in a warm terracotta pot"
+    }}
+  ],
+  "best_index": 1,
+  "reason": "Brief 1-sentence reason why this shot will get the most saves and likes."
+}}"""
+
+    vision_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL_CHAIN[0], temperature=0.2)
+    try:
+        resp = vision_llm.invoke(
+            [
+                SystemMessage(content="You are an elite botanical photography editor. Output strict JSON only."),
+                HumanMessage(content=prompt),
+            ],
+            image_paths=[sheet_path],
+            response_mime_type="application/json",
+            max_image_side=1152,
+        )
+        parsed = json.loads(_strip_json_fences(resp.content))
+    except Exception as exc:
+        print(f"⚠️ Vision jury unavailable ({_redact_secrets(str(exc))[:160]}); using technical score.")
+        return {}
+
+    scored_rows = []
+    for row in parsed.get("scores", []) or []:
+        try:
+            idx1 = int(row.get("index", 0))
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= idx1 <= len(shortlist)):
+            continue
+        wow = float(row.get("visual_wow", 0) or 0)
+        purity = float(row.get("subject_purity", 0) or 0)
+        match = float(row.get("species_match", 0) or 0)
+        comp = float(row.get("composition_4x5", 0) or 0)
+        bad_wm = bool(row.get("has_watermark_or_text", False))
+        bad_clutter = bool(row.get("has_people_or_clutter", False))
+        composite = 0.44 * wow + 0.25 * purity + 0.18 * match + 0.13 * comp
+        if bad_wm:
+            composite -= 6.0
+        if bad_clutter:
+            composite -= 3.5
+        scored_rows.append({
+            "winner_idx": idx1 - 1,
+            "composite_score": round(composite, 2),
+            "visual_wow": round(wow, 1),
+            "subject_purity": round(purity, 1),
+            "species_match": round(match, 1),
+            "composition_4x5": round(comp, 1),
+            "has_watermark_or_text": bad_wm,
+            "has_people_or_clutter": bad_clutter,
+            "detected_plant_name": str(row.get("detected_plant_name") or "").strip(),
+            "visual_notes": str(row.get("visual_notes") or "").strip(),
+            "model_used": resp.model_used,
+            "reason": str(parsed.get("reason") or "").strip(),
+        })
+
+    if not scored_rows:
+        return {}
+    scored_rows.sort(key=lambda r: (not r["has_watermark_or_text"], r["composite_score"], r["visual_wow"]), reverse=True)
+    for r in scored_rows:
+        flags = ""
+        if r["has_watermark_or_text"]:
+            flags += " [WATERMARK/TEXT]"
+        if r["has_people_or_clutter"]:
+            flags += " [CLUTTER]"
+        print(
+            f"   🎨 Jury #{r['winner_idx'] + 1} ({shortlist[r['winner_idx']]['source']}): "
+            f"total={r['composite_score']:.2f} (wow={r['visual_wow']}, purity={r['subject_purity']}, "
+            f"match={r['species_match']}, comp={r['composition_4x5']}){flags} — {r['detected_plant_name']}"
+        )
+    return scored_rows[0]
+
+
+def _evaluate_plant_pool(plant_name: str, output_dir: str = "output") -> dict:
+    """Gather, OpenCV-screen, and Gemini-Vision-rank candidates for a single plant name."""
     queries = [
-        f"{plant_name} aesthetic houseplant",
-        f"{plant_name} indoor plant",
-        f"sunlit houseplant indoor pot",
+        f"{plant_name} aesthetic houseplant sunlight",
+        f"{plant_name} potted indoor plant",
+        f"{plant_name} botanical close up leaves",
     ]
     all_candidates = []
     seen_ids = set()
 
     for q_idx, q in enumerate(queries):
         batch = []
-        batch.extend(fetch_unsplash_candidates(q, per_page=20))
-        batch.extend(fetch_pexels_candidates(q, per_page=20))
-        batch.extend(fetch_pixabay_candidates(q, per_page=20))
-        if q_idx == 0 and len(batch) < 4:
+        batch.extend(fetch_unsplash_candidates(q, per_page=18))
+        batch.extend(fetch_pexels_candidates(q, per_page=18))
+        batch.extend(fetch_pixabay_candidates(q, per_page=18))
+        if q_idx == 0 and len(batch) < 6:
             batch.extend(fetch_inaturalist_candidates(plant_name, per_page=10))
 
         for c in batch:
@@ -493,35 +881,164 @@ def select_best_plant_image(plant_name: str, output_dir: str = "output") -> tupl
             if cid not in seen_ids and not is_duplicate_image(cid):
                 seen_ids.add(cid)
                 c["history_id"] = cid
-                c["score"] = score_image_candidate(c)
+                c["score"] = score_image_candidate(c, plant_name=plant_name)
                 all_candidates.append(c)
 
-        if len(all_candidates) >= 12:
+        if len(all_candidates) >= 18:
             break
 
+    # Final safety fallback if a rare species yielded almost zero hits across all 4 APIs
+    if len(all_candidates) < 3:
+        for fallback_q in ("lush sunlit houseplant ceramic pot portrait", "aesthetic tropical indoor plant window light"):
+            for c in (
+                fetch_unsplash_candidates(fallback_q, per_page=15)
+                + fetch_pexels_candidates(fallback_q, per_page=15)
+            ):
+                cid = c.get("history_id") or extract_image_id(c["url"])
+                if cid not in seen_ids and not is_duplicate_image(cid):
+                    seen_ids.add(cid)
+                    c["history_id"] = cid
+                    c["score"] = score_image_candidate(c, plant_name=plant_name)
+                    all_candidates.append(c)
+
     if not all_candidates:
-        raise RuntimeError(f"No unique HD plant image found for '{plant_name}'.")
+        return {}
 
-    all_candidates.sort(key=lambda c: c["score"], reverse=True)
-    print(f"🔍 Ranked {len(all_candidates)} unique candidates for '{plant_name}' (top score: {all_candidates[0]['score']:.1f} from {all_candidates[0]['source']})")
+    shortlist = _build_diverse_shortlist(all_candidates, limit=9)
+    print(
+        f"🔍 Gathered {len(all_candidates)} unique candidates for '{plant_name}' "
+        f"(shortlisted {len(shortlist)} across sources: "
+        f"{sorted({c['source'] for c in shortlist})})"
+    )
 
-    for cand in all_candidates[:3]:
-        local_path = save_image_locally(cand["url"], plant_name, output_dir=output_dir)
+    passed_cands = []
+    downloaded_fallback = []
+    for idx, cand in enumerate(shortlist, start=1):
+        local_path = save_image_locally(cand["url"], plant_name, output_dir=output_dir, suffix=f"c{idx:02d}")
         if not local_path:
             continue
-        if check_image_aesthetics(local_path):
-            save_image_to_history(cand["history_id"])
-            print(f"✅ Selected best image ({cand['source']}, score={cand['score']:.1f}): {cand['url']}")
-            return cand["url"], local_path, cand["source"]
-        print(f"⚠️ Candidate failed fast quality gate, trying next...")
+        cand = dict(cand)
+        cand["local_path"] = local_path
+        ok, tech_score, metrics = score_image_technical_quality(local_path)
+        cand["tech_score"] = tech_score
+        cand["tech_metrics"] = metrics
+        downloaded_fallback.append(cand)
+        if ok:
+            cand["combined_score"] = round(0.45 * cand["score"] + 0.55 * tech_score, 2)
+            passed_cands.append(cand)
+            print(f"   ✓ cand #{idx:02d} ({cand['source']}) tech={tech_score:.1f} {metrics}")
+        else:
+            print(f"   ✗ cand #{idx:02d} ({cand['source']}) rejected: {metrics.get('reason')}")
+        if len(passed_cands) >= 6:
+            break
 
-    # Fallback: use top downloaded candidate if all 3 failed strict threshold
-    fallback = all_candidates[0]
-    local_path = save_image_locally(fallback["url"], plant_name, output_dir=output_dir)
-    if not local_path:
-        raise RuntimeError(f"Failed to download selected image for '{plant_name}'.")
-    save_image_to_history(fallback["history_id"])
-    return fallback["url"], local_path, fallback["source"]
+    if not passed_cands:
+        if not downloaded_fallback:
+            return {}
+        best = max(downloaded_fallback, key=lambda c: c.get("score", 0.0))
+        return {
+            "candidate": best,
+            "plant_name": plant_name,
+            "visual_notes": "",
+            "vision_score": 0.0,
+            "visual_wow": 0.0,
+            "model_used": "",
+        }
+
+    passed_cands.sort(key=lambda c: c.get("combined_score", 0.0), reverse=True)
+    jury = pick_best_image_with_vision(passed_cands, plant_name, output_dir=output_dir)
+    if jury and jury.get("winner_idx") is not None:
+        winner = passed_cands[jury["winner_idx"]]
+        final_plant = plant_name
+        det_name = jury.get("detected_plant_name", "").strip()
+        if det_name and len(det_name) <= 45 and jury.get("species_match", 10.0) <= 5.5:
+            print(f"🌿 Updating caption plant name to match actual winning photo: '{plant_name}' -> '{det_name}'")
+            final_plant = det_name
+        print(
+            f"🏆 Vision Jury ({jury.get('model_used', 'gemini')}) picked #{jury['winner_idx'] + 1} "
+            f"({winner['source']}, score={jury['composite_score']:.2f}/10, wow={jury['visual_wow']}/10): "
+            f"{jury.get('reason', '')}"
+        )
+        return {
+            "candidate": winner,
+            "plant_name": final_plant,
+            "visual_notes": jury.get("visual_notes", ""),
+            "vision_score": float(jury.get("composite_score", 0.0)),
+            "visual_wow": float(jury.get("visual_wow", 0.0)),
+            "model_used": jury.get("model_used", ""),
+        }
+
+    best = passed_cands[0]
+    return {
+        "candidate": best,
+        "plant_name": plant_name,
+        "visual_notes": "",
+        "vision_score": 0.0,
+        "visual_wow": 0.0,
+        "model_used": "",
+    }
+
+
+def select_amazing_plant_photo(plant_name: str, output_dir: str = "output", max_species_attempts: int = 2) -> tuple:
+    """
+    Multi-stage editorial selector: searches Unsplash/Pexels/Pixabay/iNaturalist, runs bokeh-aware
+    OpenCV quality scoring, and has Gemini Vision pick the single most breathtaking 4:5 plant photo.
+    If the first plant's top shot falls below the aesthetic bar (wow < 7.0), tries a backup plant
+    and returns the absolute best winner: (url, local_path, source, verified_plant_name, visual_notes).
+    """
+    tried = [plant_name]
+    best_result = None
+
+    for attempt in range(max_species_attempts):
+        cur_plant = tried[-1]
+        res = _evaluate_plant_pool(cur_plant, output_dir=output_dir)
+        if res:
+            if best_result is None or (
+                res["vision_score"],
+                res["visual_wow"],
+                res["candidate"].get("combined_score", 0.0),
+            ) > (
+                best_result["vision_score"],
+                best_result["visual_wow"],
+                best_result["candidate"].get("combined_score", 0.0),
+            ):
+                best_result = res
+
+            # Accept immediately if Vision Jury gave it a stunner score (or Vision was disabled/unavailable)
+            if res["vision_score"] == 0.0 or (res["visual_wow"] >= 7.0 and res["vision_score"] >= 6.8):
+                break
+            if attempt + 1 < max_species_attempts:
+                print(
+                    f"🔁 Top shot for '{cur_plant}' was only wow={res['visual_wow']}/10 "
+                    f"(below 7.0 magazine bar); trying a backup plant for an even better photo..."
+                )
+        pool_left = [p for p in PLANT_LIST if p not in tried]
+        if not pool_left:
+            break
+        tried.append(random.choice(pool_left))
+
+    if not best_result:
+        raise RuntimeError(f"No unique HD plant image found for '{plant_name}'.")
+
+    winner = best_result["candidate"]
+    save_image_to_history(winner["history_id"])
+    print(
+        f"✅ Final selected photo ({winner['source']}, plant='{best_result['plant_name']}', "
+        f"tech={winner.get('tech_score', 0):.1f}, vision={best_result['vision_score']:.2f}/10): {winner['url']}"
+    )
+    return (
+        winner["url"],
+        winner["local_path"],
+        winner["source"],
+        best_result["plant_name"],
+        best_result["visual_notes"],
+    )
+
+
+def select_best_plant_image(plant_name: str, output_dir: str = "output") -> tuple:
+    """Backwards-compatible wrapper returning (selected_url, local_path, source_name)."""
+    url, local_path, source, _, _ = select_amazing_plant_photo(plant_name, output_dir=output_dir)
+    return url, local_path, source
 
 
 def search_plant_image(query: str) -> str:
@@ -842,16 +1359,23 @@ def build_query(plant_name):
     return f"{plant_name} indoor pot"
 
 
-def generate_caption(plant: str, image_url: str) -> str:
+def generate_caption(
+    plant: str,
+    image_url: str,
+    *,
+    local_image_path: str = "",
+    visual_notes: str = "",
+) -> str:
     """
-    Generates an engagement-optimized Instagram caption designed for saves, comments,
-    and follower growth (Hook -> Save-Worthy Care Tip -> Comment Question -> Clean Hashtags).
+    Generates an engagement-optimized, vision-grounded Instagram caption designed for saves,
+    comments, and follower growth (Hook -> Save-Worthy Care Tip -> Comment Question -> Clean Hashtags).
     """
+    visual_ctx = f"\nPhoto observation from our editor: {visual_notes.strip()}\n" if visual_notes and visual_notes.strip() else ""
     prompt = f"""
 You are a top botanical Instagram growth strategist for @blurry_plant_love (a fast-growing houseplant community).
 
-Write a high-engagement caption for a stunning photo of "{plant}" with this exact structure:
-1. HOOK LINE: One short, intriguing, relatable or surprising sentence about {plant} (with 1-2 fitting emojis).
+Write a high-engagement caption for the attached stunning photo of "{plant}"{visual_ctx} with this exact structure:
+1. HOOK LINE: One short, intriguing, relatable or surprising sentence about {plant} that subtly connects to the visual mood/lighting/foliage visible in the photo (with 1-2 fitting emojis).
 2. CARE SECRET (SAVE-WORTHY): A blank line, then "🌱 Care Secret:" followed by 2 crisp, practical sentences on how to make {plant} thrive (light, watering, humidity, or propagation tip people want to save).
 3. COMMENT PROMPT: A blank line, then one easy-to-answer question asking readers about their experience with {plant} (e.g., "Do you have one in your collection, or is it still on your wishlist? 👇").
 
@@ -865,10 +1389,13 @@ Rules:
         SystemMessage(content="You write viral, save-worthy Instagram captions for houseplant lovers."),
         HumanMessage(content=prompt)
     ]
-    response = llm.invoke(messages)
+    img_list = [local_image_path] if (local_image_path and os.path.exists(local_image_path)) else None
+    response = llm.invoke(messages, image_paths=img_list, max_image_side=768)
+    print(f"✍️ Caption generated with {response.model_used or llm.model} (vision={'yes' if img_list else 'no'}).")
     gemini_caption = re.sub(r"[*_`]", "", response.content.strip())
 
-    plant_tag = "#" + re.sub(r"[^a-zA-Z0-9]", "", plant).lower()
+    plant_slug = re.sub(r"[^a-zA-Z0-9]", "", plant).lower() or "houseplant"
+    plant_tag = f"#{plant_slug}"
     curated_tags = " ".join(dict.fromkeys([
         plant_tag,
         "#houseplants", "#plantcare", "#urbanjungle",
@@ -883,16 +1410,19 @@ Rules:
     return final_caption
 
 
-def save_image_locally(image_image_url: str, plant_name: str, output_dir: str = "output") -> str:
+def save_image_locally(image_image_url: str, plant_name: str, output_dir: str = "output", suffix: str = "") -> str:
     """
     Downloads the image from the provided URL and saves it locally
-    in the specified output directory with the plant name and timestamp as filename.
+    in the specified output directory with a sanitized plant slug, timestamp, and optional suffix.
     Returns the local file path.
     """
     os.makedirs(output_dir, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    file_name = f"{plant_name.replace(' ', '_').lower()}_{timestamp}.jpg"
+    safe_plant = re.sub(r"[^a-z0-9]+", "_", plant_name.lower()).strip("_")[:40] or "plant"
+    safe_suffix = re.sub(r"[^a-zA-Z0-9_-]+", "", str(suffix or "")).strip("_")
+    suffix_part = f"_{safe_suffix}" if safe_suffix else ""
+    file_name = f"{safe_plant}_{timestamp}{suffix_part}.jpg"
     output_path = os.path.join(output_dir, file_name)
 
     try:
@@ -908,45 +1438,86 @@ def save_image_locally(image_image_url: str, plant_name: str, output_dir: str = 
         return ""
 
 
+def _compute_saliency_center(rgb_image) -> tuple:
+    """Estimate (cx_frac, cy_frac) of the main botanical subject via Sobel edges + HSV saturation."""
+    h, w = rgb_image.shape[:2]
+    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(gx, gy)
+    grad_max = float(np.percentile(grad, 99)) or 1.0
+    grad_norm = np.clip(grad / grad_max, 0.0, 1.0)
+
+    hsv = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2HSV)
+    sat_norm = hsv[:, :, 1].astype(np.float32) / 255.0
+    sal = 0.65 * grad_norm + 0.35 * sat_norm
+
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    center_bias = np.clip(1.0 - 0.35 * (xx * xx + yy * yy), 0.25, 1.0)
+    weights = sal * center_bias
+    total = float(np.sum(weights))
+    if total <= 1e-6:
+        return 0.5, 0.5
+
+    cx = float(np.sum(weights * np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :])) / total
+    cy = float(np.sum(weights * np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None])) / total
+    # Damp toward geometric center so framing stays naturally balanced
+    return 0.65 * cx + 0.35 * 0.5, 0.65 * cy + 0.35 * 0.5
+
+
 def enhance_plant_image(input_path: str, output_path: str) -> None:
     """
-    Frames the photo to Instagram's optimal 4:5 portrait (1080x1350) for maximum feed
-    real estate, and applies subtle, natural botanical color grading.
+    Frames the photo to Instagram's optimal 4:5 portrait (1080x1350) using saliency-guided
+    cropping so the plant stays centered, then applies subtle editorial botanical grading
+    (blended LAB CLAHE micro-contrast, gentle foliage vibrancy, and clean unsharp masking).
     """
     image = cv2.imread(input_path)
     if image is None:
         raise RuntimeError(f"Could not read image at {input_path}")
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-    # Subtle natural green vibrancy (avoids artificial neon look)
-    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+    # Smart saliency-guided 4:5 crop center before resizing
+    cx_frac, cy_frac = _compute_saliency_center(rgb)
+
+    # Subtle micro-contrast via LAB L-channel CLAHE blended at 25% (preserves soft shadows & highlights)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8))
+    l_enhanced = cv2.addWeighted(clahe.apply(l_ch), 0.25, l_ch, 0.75, 0)
+    rgb = cv2.cvtColor(cv2.merge([l_enhanced, a_ch, b_ch]), cv2.COLOR_LAB2RGB)
+
+    # Gentle natural green vibrancy (skip near-neutral pixels so white/beige walls stay clean)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     h, s, v = cv2.split(hsv)
-    mask_green = (h > 35) & (h < 90)
-    s[mask_green] = np.clip(s[mask_green] * 1.18, 0, 255).astype(np.uint8)
+    mask_green = (h > 35) & (h < 90) & (s > 25)
+    s[mask_green] = np.clip(s[mask_green].astype(np.float32) * 1.10, 0, 255).astype(np.uint8)
     enhanced_rgb = cv2.cvtColor(cv2.merge([h, s, v]), cv2.COLOR_HSV2RGB)
 
     img = Image.fromarray(enhanced_rgb)
 
-    # Center-crop to 4:5 portrait (0.8 aspect ratio) and resize to 1080x1350
+    # Saliency-guided crop to 4:5 portrait (0.8 aspect ratio) and resize to 1080x1350
     w, h_px = img.size
     target_ratio = 4 / 5
     current_ratio = w / max(h_px, 1)
     if current_ratio > target_ratio:
         new_w = int(h_px * target_ratio)
-        left = (w - new_w) // 2
+        left = int(round(cx_frac * w - new_w / 2.0))
+        left = max(0, min(left, w - new_w))
         img = img.crop((left, 0, left + new_w, h_px))
     elif current_ratio < target_ratio:
         new_h = int(w / target_ratio)
-        top = (h_px - new_h) // 2
+        top = int(round(cy_frac * h_px - new_h / 2.0))
+        top = max(0, min(top, h_px - new_h))
         img = img.crop((0, top, w, top + new_h))
 
     img = img.resize((1080, 1350), Image.LANCZOS)
-    img = ImageEnhance.Brightness(img).enhance(1.04)
-    img = ImageEnhance.Contrast(img).enhance(1.12)
-    img = ImageEnhance.Sharpness(img).enhance(1.25)
+    img = ImageEnhance.Contrast(img).enhance(1.06)
+    img = ImageEnhance.Color(img).enhance(1.04)
+    img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=115, threshold=3))
 
-    img.save(output_path, quality=95)
-    print(f"Enhanced 4:5 image saved to {output_path}")
+    img.save(output_path, format="JPEG", quality=95, subsampling=0, optimize=True, progressive=True)
+    print(f"Enhanced 4:5 editorial image saved to {output_path} (crop_center=({cx_frac:.2f},{cy_frac:.2f}))")
 
 
 def upload_to_cloudinary(local_path: str) -> str:
@@ -986,13 +1557,18 @@ if __name__ == "__main__":
     plant_name = random.choice(PLANT_LIST)
     print(f"Selected plant: {plant_name}")
 
-    image_url, local_image_path, source_name = select_best_plant_image(plant_name)
-    print(f"Best image ({source_name}): {image_url}")
+    image_url, local_image_path, source_name, verified_plant, visual_notes = select_amazing_plant_photo(plant_name)
+    print(f"Best image ({source_name}, plant='{verified_plant}'): {image_url}")
 
-    caption = generate_caption(plant_name, image_url)
+    caption = generate_caption(
+        verified_plant,
+        image_url,
+        local_image_path=local_image_path,
+        visual_notes=visual_notes,
+    )
     print(f"Generated caption:\n{caption}")
 
-    enhanced_path = local_image_path.replace(".jpg", "_enhanced.jpg")
+    enhanced_path = f"{os.path.splitext(local_image_path)[0]}_enhanced.jpg"
     enhance_plant_image(local_image_path, enhanced_path)
 
     cloudinary_url = upload_to_cloudinary(enhanced_path)
