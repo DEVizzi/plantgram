@@ -345,3 +345,7 @@ pexels-photo-32534029
 unsplash-rnoCD2dspdg
 photo-1610017026733
 plant:variegated monstera
+unsplash-GhsrD0OLJzo
+photo-1660458528345
+dhash:4962e4cc8d9949c3
+plant:homalomena
