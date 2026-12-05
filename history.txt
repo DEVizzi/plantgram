@@ -357,3 +357,6 @@ unsplash-B1cJcYPoFxY
 photo-1616435577207
 dhash:da4e1e2f1b3736c2
 plant:sacred lotus
+pexels-photo-17720156
+dhash:8343191d5f197869
+plant:majesty palm
