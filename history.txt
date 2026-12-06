@@ -360,3 +360,6 @@ plant:sacred lotus
 pexels-photo-17720156
 dhash:8343191d5f197869
 plant:majesty palm
+pexels-photo-14500060
+dhash:2f4d9c1f3c79fff9
+plant:areca palm
