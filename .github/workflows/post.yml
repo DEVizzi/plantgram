@@ -1,11 +1,6 @@
 name: Automated Instagram Plant Post
 
 on:
-  schedule:
-    # Twice daily at global peak engagement windows (off :00 to avoid GitHub cron queue delays)
-    - cron: "17 8 * * *"  # 08:17 UTC = 1:47 PM IST / 8:17 AM GMT / 9:17 AM CET / 4:17 PM SGT / 7:17 PM AEDT
-    - cron: "17 16 * * *" # 16:17 UTC = 9:47 PM IST / 11:17 AM EST / 8:17 AM PST / 4:17 PM GMT / 5:17 PM CET
-
   workflow_dispatch:
     inputs:
       check_token_only:
