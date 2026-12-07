@@ -371,3 +371,6 @@ unsplash-90gZMzu712M
 photo-1593234273421
 dhash:5b5586aa21311c92
 plant:tradescantia
+pexels-photo-29236092
+dhash:d3c5d5f3f3d3cbcb
+plant:dwarf banana plant
