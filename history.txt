@@ -377,3 +377,6 @@ plant:dwarf banana plant
 pexels-photo-9414277
 dhash:aff7ee9020a5c74c
 plant:foxtail fern
+pexels-photo-17764698
+dhash:60f07133264bd249
+plant:mexican snowball succulent
