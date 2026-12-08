@@ -374,3 +374,6 @@ plant:tradescantia
 pexels-photo-29236092
 dhash:d3c5d5f3f3d3cbcb
 plant:dwarf banana plant
+pexels-photo-9414277
+dhash:aff7ee9020a5c74c
+plant:foxtail fern
