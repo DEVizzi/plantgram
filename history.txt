@@ -380,3 +380,6 @@ plant:foxtail fern
 pexels-photo-17764698
 dhash:60f07133264bd249
 plant:mexican snowball succulent
+pexels-photo-8796814
+dhash:6321b9531e3e161b
+plant:lady palm
