@@ -383,3 +383,6 @@ plant:mexican snowball succulent
 pexels-photo-8796814
 dhash:6321b9531e3e161b
 plant:lady palm
+pexels-photo-28505072
+dhash:944cc7a5edd746de
+plant:vinca flower
