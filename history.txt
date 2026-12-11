@@ -398,3 +398,7 @@ unsplash-Gp3Y7zVhHms
 photo-1643058193371
 dhash:f8d8f0f0f0f83878
 plant:golden pothos
+unsplash-UNstgivmRVw
+photo-1780139618014
+dhash:e365617170686960
+plant:bamboo palm
