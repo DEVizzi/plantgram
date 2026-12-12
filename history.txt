@@ -405,3 +405,7 @@ plant:bamboo palm
 pexels-photo-35293763
 dhash:ffbbfcedcda436bf
 plant:golden pothos
+unsplash-bRa4AmPjeOI
+photo-1622479303257
+dhash:ebcbe61d91231c3d
+plant:string of hearts
