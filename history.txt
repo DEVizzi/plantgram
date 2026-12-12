@@ -402,3 +402,6 @@ unsplash-UNstgivmRVw
 photo-1780139618014
 dhash:e365617170686960
 plant:bamboo palm
+pexels-photo-35293763
+dhash:ffbbfcedcda436bf
+plant:golden pothos
