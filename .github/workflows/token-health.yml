@@ -29,6 +29,7 @@ jobs:
           FB_APP_SECRET: ${{ secrets.FB_APP_SECRET }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
         run: |
+          set -o pipefail
           python3 - <<'PY' | tee result.txt
           import datetime
           import json
