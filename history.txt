@@ -431,3 +431,6 @@ plant:fiddle leaf fig
 pexels-photo-13644836
 dhash:4a85233bb178e36e
 plant:echeveria succulent
+pexels-photo-35795996
+dhash:061322212424c4c6
+plant:golden pothos
