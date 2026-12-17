@@ -434,3 +434,6 @@ plant:echeveria succulent
 pexels-photo-35795996
 dhash:061322212424c4c6
 plant:golden pothos
+pexels-photo-24403636
+dhash:e373ebe77e3a3e9b
+plant:kumquat tree
