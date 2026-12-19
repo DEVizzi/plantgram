@@ -38,11 +38,22 @@ _SECRET_ENV_KEYS = (
     "IG_USER_TOKEN",
     "FB_APP_SECRET",
     "GOOGLE_API_KEY",
+    "IZAZ246_GEM_API_KEY",
+    "DEVIZZIE_GEM_API_KEY",
     "PIXABAY_API_KEY",
     "UNSPLASH_ACCESS_KEY",
     "PEXELS_API_KEY",
     "CLOUDINARY_API_SECRET",
 )
+
+
+def _get_gemini_api_keys() -> list:
+    keys = []
+    for k in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "IZAZ246_GEM_API_KEY", "DEVIZZIE_GEM_API_KEY"):
+        v = (os.getenv(k) or "").strip()
+        if v and v not in keys:
+            keys.append(v)
+    return keys
 
 cloudinary.config(
     cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
@@ -118,8 +129,8 @@ class ChatGoogleGenerativeAI:
         response_mime_type: str = "",
         max_image_side: int = 1152,
     ) -> _GeminiResponse:
-        api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
-        if not api_key:
+        api_keys = _get_gemini_api_keys()
+        if not api_keys:
             raise ValueError("GOOGLE_API_KEY environment variable is not set.")
         sys_parts = [m.content for m in messages if isinstance(m, SystemMessage)]
         user_parts = [m.content for m in messages if not isinstance(m, SystemMessage)]
@@ -139,31 +150,35 @@ class ChatGoogleGenerativeAI:
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
 
-        headers = {"x-goog-api-key": api_key}
         candidates = list(dict.fromkeys([self.model, *GEMINI_MODEL_CHAIN]))
         last_resp = None
         last_exc = None
-        for candidate_model in candidates:
-            url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
-            try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
-                last_resp = resp
-                if resp.status_code in (400, 404, 429, 500, 503, 504):
-                    print(f"ℹ️ Gemini model {candidate_model} returned HTTP {resp.status_code}; trying fallback...")
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                parts = data["candidates"][0]["content"].get("parts", [])
-                non_thought = "".join(
-                    p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")
-                ).strip()
-                text = non_thought or str(parts[0].get("text", "")).strip()
-                if not text:
-                    raise ValueError("Empty response text from Gemini")
-                return _GeminiResponse(text, model_used=candidate_model)
-            except Exception as exc:
-                last_exc = exc
-                print(f"ℹ️ Gemini model {candidate_model} failed ({_redact_secrets(str(exc))[:140]}); trying fallback...")
+        for api_key in api_keys:
+            headers = {"x-goog-api-key": api_key}
+            for candidate_model in candidates:
+                url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
+                try:
+                    resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
+                    last_resp = resp
+                    if resp.status_code in (401, 403):
+                        print(f"ℹ️ Gemini key returned HTTP {resp.status_code}; trying fallback key...")
+                        break
+                    if resp.status_code in (400, 404, 429, 500, 503, 504):
+                        print(f"ℹ️ Gemini model {candidate_model} returned HTTP {resp.status_code}; trying fallback...")
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    parts = data["candidates"][0]["content"].get("parts", [])
+                    non_thought = "".join(
+                        p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                    ).strip()
+                    text = non_thought or str(parts[0].get("text", "")).strip()
+                    if not text:
+                        raise ValueError("Empty response text from Gemini")
+                    return _GeminiResponse(text, model_used=candidate_model)
+                except Exception as exc:
+                    last_exc = exc
+                    print(f"ℹ️ Gemini model {candidate_model} failed ({_redact_secrets(str(exc))[:140]}); trying fallback...")
         if last_resp is not None:
             raise RuntimeError(
                 f"All Gemini models failed (last HTTP {last_resp.status_code}: {_redact_secrets(last_resp.text[:220])})"
@@ -741,7 +756,7 @@ def pick_best_image_with_vision(
     Returns dict with keys: winner_idx (0-based or None), composite_score, visual_wow,
     detected_plant_name, visual_notes, model_used, reason.
     """
-    if not candidates or not (os.getenv("GOOGLE_API_KEY") or "").strip():
+    if not candidates or not _get_gemini_api_keys():
         return {}
     shortlist = candidates[:6]
     sheet_path = os.path.join(output_dir, "_vision_jury_sheet.jpg")

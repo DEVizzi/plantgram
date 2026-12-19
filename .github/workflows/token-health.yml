@@ -28,6 +28,8 @@ jobs:
           FB_APP_ID: ${{ secrets.FB_APP_ID }}
           FB_APP_SECRET: ${{ secrets.FB_APP_SECRET }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          IZAZ246_GEM_API_KEY: ${{ secrets.IZAZ246_GEM_API_KEY }}
+          DEVIZZIE_GEM_API_KEY: ${{ secrets.DEVIZZIE_GEM_API_KEY }}
         run: |
           set -o pipefail
           python3 - <<'PY' | tee result.txt
