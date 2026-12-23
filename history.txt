@@ -478,3 +478,6 @@ unsplash-C7JVebJU_7I
 photo-1795265352444
 dhash:7f0704037d7f1613
 plant:bromeliad
+pexels-photo-16968393
+dhash:1c0bc3072e240b0b
+plant:royal poinciana
