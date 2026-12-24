@@ -481,3 +481,6 @@ plant:bromeliad
 pexels-photo-16968393
 dhash:1c0bc3072e240b0b
 plant:royal poinciana
+pexels-photo-37890499
+dhash:e8426db6135d2fa3
+plant:oxalis plant
