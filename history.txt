@@ -484,3 +484,6 @@ plant:royal poinciana
 pexels-photo-37890499
 dhash:e8426db6135d2fa3
 plant:oxalis plant
+pexels-photo-10939345
+dhash:a58e3794c7e3f3b7
+plant:norfolk pine
