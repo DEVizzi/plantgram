@@ -491,3 +491,6 @@ unsplash-1uoKFjw10uI
 photo-1649674635709
 dhash:393018090c5cc40d
 plant:night blooming jasmine
+pexels-photo-36722834
+dhash:450d041c0c0c21a0
+plant:kentia palm
