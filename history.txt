@@ -509,3 +509,6 @@ plant:snake plant
 pexels-photo-40623217
 dhash:1b1f764f1f3b7b31
 plant:monstera deliciosa
+pexels-photo-35570585
+dhash:2743c2c786826e86
+plant:boston fern
