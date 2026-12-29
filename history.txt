@@ -519,3 +519,6 @@ plant:parlor palm
 pexels-photo-7663968
 dhash:f99594f4d5bddd94
 plant:pothos plant
+pexels-photo-33318702
+dhash:083064e2f0343e38
+plant:yucca plant
