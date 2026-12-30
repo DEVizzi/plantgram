@@ -522,3 +522,6 @@ plant:pothos plant
 pexels-photo-33318702
 dhash:083064e2f0343e38
 plant:yucca plant
+pexels-photo-36387679
+dhash:ad9f03230c292966
+plant:homalomena
