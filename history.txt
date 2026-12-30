@@ -525,3 +525,7 @@ plant:yucca plant
 pexels-photo-36387679
 dhash:ad9f03230c292966
 plant:homalomena
+unsplash-ZgNrzOWyTqM
+photo-1781413644921
+dhash:dd2d3daae6bce889
+plant:crown of thorns
