@@ -541,3 +541,6 @@ unsplash-401V4afudq4
 photo-1709932267239
 dhash:79bb1f571b77f9ca
 plant:boston fern
+pexels-photo-21245011
+dhash:694b063ea7cf0f3f
+plant:spider plant
