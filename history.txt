@@ -544,3 +544,6 @@ plant:boston fern
 pexels-photo-21245011
 dhash:694b063ea7cf0f3f
 plant:spider plant
+pexels-photo-4503276
+dhash:a70f93d3dbe5f177
+plant:croton plant
